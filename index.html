@@ -3,154 +3,284 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>OfflineDrop: move files between your phone and laptop, no internet needed</title>
-<meta name="description" content="Free, open-source app that sends photos, videos and files between your phone and your computer over your own Wi-Fi or hotspot. No internet, no account.">
+<script>document.documentElement.className += " js";</script>
+<title>OfflineDrop: flick files between your phone and laptop, no internet needed</title>
+<meta name="description" content="Free, open-source app that sends photos, videos and files between your phone and your computer over your own Wi-Fi or hotspot. Flick to send, fast parallel transfers, no internet, no account.">
+<meta name="theme-color" content="#070b16">
+<meta property="og:title" content="OfflineDrop: flick files between your phone and laptop">
+<meta property="og:description" content="Pick a file, flick your phone, and it lands on your laptop over your own Wi-Fi. No internet, no account, free and open source.">
+<meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232f5bff'/%3E%3Cpath d='M18 24h26l-7-7M46 40H20l7 7' stroke='white' stroke-width='5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
-    /* Dark, richer glass: more opaque surfaces so text never fights the shapes behind */
-    --bg: #070b16; --ink: #f6f8ff; --mut: #b9c2d8;
-    --glass: rgba(13,19,36,.74); --glass-hi: rgba(22,30,54,.82);
-    --edge: rgba(255,255,255,.15); --line: rgba(255,255,255,.17);
-    --shadow: 0 18px 50px rgba(0,0,0,.55);
-    --btn: #f2f5ff; --btn-ink: #0a0f1f;
-    --blue: #2f5bff; --blue-btn: #2a4fe8; --mint: #35d0a8; --sun: #ff9f43; --lilac: #b39bff;
-    --display: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
-    --body: "Instrument Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
-    color-scheme: dark;
+    --bg:#070b16; --ink:#f6f8ff; --mut:#b9c2d8;
+    --glass:rgba(13,19,36,.72); --glass-hi:rgba(22,30,54,.82);
+    --edge:rgba(255,255,255,.15); --line:rgba(255,255,255,.17);
+    --shadow:0 18px 50px rgba(0,0,0,.5);
+    --btn:#f2f5ff; --btn-ink:#0a0f1f;
+    --blue:#2f5bff; --blue-btn:#2a4fe8; --mint:#35d0a8; --sun:#ff9f43; --lilac:#b39bff;
+    --ease:cubic-bezier(.22,1,.36,1); --spring:cubic-bezier(.34,1.56,.64,1);
+    --display:"Bricolage Grotesque","Avenir Next","Segoe UI",system-ui,sans-serif;
+    --body:"Instrument Sans","Segoe UI",system-ui,-apple-system,sans-serif;
+    color-scheme:dark;
   }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; scroll-padding-top: 96px; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; max-width: 100%; overflow-x: hidden; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 17px/1.6 var(--body); overflow-x: hidden; overflow-wrap: break-word; }
-  a { color: inherit; }
-  a:focus-visible, summary:focus-visible { outline: 3px solid #8aa2ff; outline-offset: 3px; border-radius: 12px; }
-  .wrap { width: min(1120px, 100% - 40px); margin-inline: auto; }
-  @supports (padding: max(0px)) { .wrap { width: min(1120px, 100% - max(40px, env(safe-area-inset-left) + env(safe-area-inset-right) + 32px)); } }
-  .hero > *, .strip > *, .steps > * { min-width: 0; }
+  *, *::before, *::after { box-sizing:border-box; min-width:0; }
+  html { scroll-behavior:smooth; scroll-padding-top:96px; -webkit-text-size-adjust:100%; text-size-adjust:100%; max-width:100%; overflow-x:hidden; overflow-x:clip; background:var(--bg); }
+  body { margin:0; background:transparent; color:var(--ink); font:400 17px/1.6 var(--body); max-width:100%; overflow-x:hidden; overflow-x:clip; overflow-wrap:break-word; }
+  a { color:inherit; }
+  a:focus-visible, summary:focus-visible, button:focus-visible { outline:3px solid #8aa2ff; outline-offset:3px; border-radius:12px; }
+  img, svg, canvas, video { max-width:100%; }
+  .wrap { width:min(1120px, 100% - 40px); margin-inline:auto; }
+  @supports (padding:max(0px)) { .wrap { width:min(1120px, 100% - max(40px, env(safe-area-inset-left) + env(safe-area-inset-right) + 32px)); } }
 
-  /* Solid shapes sit behind the glass so the blur has something to bend */
-  .shapes { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
-  .shapes i { position: absolute; display: block; opacity: .9; filter: saturate(.92) brightness(.76); }
-  .shapes i.s2 { filter: saturate(.9) brightness(.55); }
-  .s1 { width: min(520px, 70vw); aspect-ratio: 1; border-radius: 50%; background: var(--blue); right: -8vw; top: 6vh; }
-  .s2 { width: 210px; aspect-ratio: 1; border-radius: 50%; background: var(--sun); left: 6vw; top: 58vh; }
-  .s3 { width: 300px; aspect-ratio: 1; border-radius: 64px; background: var(--mint); right: 14vw; bottom: -90px; transform: rotate(18deg); }
-  .s4 { width: 150px; aspect-ratio: 1; border-radius: 50%; background: var(--lilac); left: 38vw; top: 9vh; }
-
-  .glass {
-    background: var(--glass);
-    -webkit-backdrop-filter: blur(16px) saturate(140%);
-    backdrop-filter: blur(16px) saturate(140%);
-    border: 1px solid var(--edge);
-    box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.12);
+  /* ---------- backdrop: solid shapes the glass can bend, drifting + scroll parallax ---------- */
+  .shapes { position:fixed; inset:0; z-index:-1; pointer-events:none; overflow:hidden; contain:strict; background:var(--bg); }
+  .shapes i { position:absolute; display:block; opacity:.9; filter:saturate(.92) brightness(.76); will-change:transform; translate:0 calc(var(--sy,0) * var(--p,0) * 1px); }
+  .shapes i.s2 { filter:saturate(.9) brightness(.55); }
+  .s1 { --p:-.07; width:min(520px,70vw); aspect-ratio:1; border-radius:50%; background:var(--blue); right:-8vw; top:6vh; }
+  .s2 { --p:-.12; width:210px; aspect-ratio:1; border-radius:50%; background:var(--sun); left:6vw; top:58vh; }
+  .s3 { --p:-.04; width:300px; aspect-ratio:1; border-radius:64px; background:var(--mint); right:14vw; bottom:-90px; transform:rotate(18deg); }
+  .s4 { --p:-.1; width:150px; aspect-ratio:1; border-radius:50%; background:var(--lilac); left:38vw; top:9vh; }
+  @media (prefers-reduced-motion:no-preference) {
+    .s1 { animation:drift 14s ease-in-out infinite alternate; }
+    .s2 { animation:drift 11s ease-in-out infinite alternate-reverse; }
+    .s3 { animation:spin 20s ease-in-out infinite alternate; }
+    .s4 { animation:drift 9s ease-in-out infinite alternate; }
   }
+  @keyframes drift { to { transform:translateY(26px); } }
+  @keyframes spin { from { transform:rotate(18deg); } to { transform:rotate(40deg) translateY(-14px); } }
 
-  /* Navigation */
-  .nav { position: sticky; top: 14px; z-index: 10; margin-top: 14px; display: flex; align-items: center; justify-content: space-between;
-         padding: 10px 12px 10px 18px; border-radius: 999px; }
-  .brand { display: flex; align-items: center; gap: 10px; font: 700 20px var(--display); text-decoration: none; letter-spacing: -.01em; }
-  .mark { width: 32px; height: 32px; border-radius: 10px; background: var(--blue); display: grid; place-items: center; }
-  .nav ul { display: flex; gap: 6px; list-style: none; margin: 0; padding: 0; align-items: center; }
-  .nav li a { text-decoration: none; padding: 8px 14px; border-radius: 999px; font-weight: 500; font-size: 15px; color: #d3daec; }
-  .nav li a:hover { color: #fff; background: rgba(255,255,255,.12); }
-  .nav li a.btn { color: var(--btn-ink); }
-  .nav li a.btn:hover { background: #fff; }
+  .glass { background:var(--glass); -webkit-backdrop-filter:blur(16px) saturate(140%); backdrop-filter:blur(16px) saturate(140%);
+           border:1px solid var(--edge); box-shadow:var(--shadow), inset 0 1px 0 rgba(255,255,255,.12); }
+  /* soft light that follows the pointer */
+  .spot { position:relative; overflow:hidden; }
+  .spot::before { content:""; position:absolute; inset:0; pointer-events:none; opacity:0; transition:opacity .4s ease;
+                  background:radial-gradient(360px circle at var(--mx,50%) var(--my,50%), rgba(140,165,255,.16), transparent 65%); }
+  @media (hover:hover) { .spot:hover::before { opacity:1; } }
+  .spot > * { position:relative; }
 
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 14px 24px; border-radius: 999px;
-         font: 600 16px var(--body); text-decoration: none; background: var(--btn); color: var(--btn-ink); border: 1px solid transparent; transition: transform .15s ease; }
-  .btn:hover { transform: translateY(-2px); }
-  .btn.ghost { background: var(--glass-hi); color: var(--ink); border-color: rgba(255,255,255,.26); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
-  .btn.ghost:hover { background: rgba(32,43,76,.88); }
-  .btn.small { padding: 9px 18px; font-size: 15px; }
-  .btn svg { flex: none; }
+  /* ---------- scroll reveal (only when JS is on, so nothing is ever hidden without it) ---------- */
+  .js .rv { opacity:0; transform:translateY(26px) scale(.985); filter:blur(6px);
+            transition:opacity .8s var(--ease) var(--d,0s), transform .9s var(--ease) var(--d,0s), filter .8s var(--ease) var(--d,0s); }
+  .js .rv.in { opacity:1; transform:none; filter:none; }
 
-  /* Hero */
-  .hero { display: grid; grid-template-columns: 1.02fr .98fr; gap: 56px; align-items: center; padding: 72px 0 56px; }
-  h1 { font: 700 clamp(40px, 6vw, 68px)/1.02 var(--display); letter-spacing: -.035em; margin: 0 0 22px; color: #fff; text-shadow: 0 2px 24px rgba(0,0,0,.35); }
-  .lead { font-size: 19px; color: #d0d7ea; text-shadow: 0 1px 14px rgba(0,0,0,.55); max-width: 33em; margin: 0 0 32px; }
-  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
-  .fine { margin: 18px 0 0; font-size: 14.5px; color: #c4cce0; text-shadow: 0 1px 12px rgba(0,0,0,.6); }
-  #mobilenote { display: none; margin: 16px 0 0; padding: 12px 16px; border-radius: 16px; font-size: 15px; background: var(--glass-hi); }
+  /* ---------- nav ---------- */
+  .nav { position:sticky; top:14px; z-index:20; margin-top:14px; display:flex; align-items:center; justify-content:space-between; gap:10px;
+         padding:10px 12px 10px 18px; border-radius:999px; transition:padding .35s var(--ease), background .35s ease, box-shadow .35s ease, transform .6s var(--ease); animation:navIn .9s var(--ease) both; }
+  .nav.scrolled { padding-block:7px; background:rgba(9,13,26,.9); }
+  @keyframes navIn { from { opacity:0; transform:translateY(-20px); } to { opacity:1; transform:none; } }
+  .brand { display:flex; align-items:center; gap:10px; font:700 20px var(--display); text-decoration:none; letter-spacing:-.01em; flex:none; }
+  .mark { width:32px; height:32px; border-radius:10px; background:var(--blue); display:grid; place-items:center; transition:transform .5s var(--spring); }
+  .brand:hover .mark { transform:rotate(-10deg) scale(1.08); }
+  .nav ul { display:flex; gap:4px; list-style:none; margin:0; padding:0; align-items:center; }
+  .nav li a { display:block; text-decoration:none; padding:8px 14px; border-radius:999px; font-weight:500; font-size:15px; color:#d3daec; transition:background .25s ease, color .25s ease; }
+  .nav li a:hover, .nav li a.on { color:#fff; background:rgba(255,255,255,.12); }
+  .nav li a.btn { color:var(--btn-ink); background:var(--btn); }
+  .nav li a.btn.ghost { color:var(--ink); background:var(--glass-hi); }
+  .nav li a.btn:hover { background:#fff; color:var(--btn-ink); }
 
-  .scene { position: relative; min-height: 470px; }
-  .win { position: absolute; left: 0; top: 14px; width: 84%; border-radius: 26px; padding: 18px 20px 22px; }
-  .dots { display: flex; align-items: center; gap: 7px; margin-bottom: 18px; }
-  .dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--line); }
-  .dots span { margin-left: 8px; font: 600 14px var(--display); color: var(--mut); }
-  .lbl { margin: 0 0 12px; font: 700 15px var(--display); }
-  .row { margin-bottom: 16px; }
-  .rn { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
-  .rn b { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rn span, .row small { color: var(--mut); font-size: 13.5px; }
-  .track { height: 7px; border-radius: 99px; background: var(--line); margin: 7px 0 4px; overflow: hidden; }
-  .track u { display: block; height: 100%; border-radius: 99px; background: var(--mint); width: var(--to); }
-  .track u.go { background: var(--blue); }
-  .phone { position: absolute; right: 0; bottom: 0; width: 46%; min-width: 210px; border-radius: 38px; padding: 30px 16px 20px; border-width: 2px; }
-  .phone::before { content: ""; position: absolute; top: 11px; left: 50%; width: 54px; height: 6px; margin-left: -27px; border-radius: 9px; background: var(--line); }
-  .pf { padding: 11px 12px; border-radius: 16px; background: var(--glass-hi); border: 1px solid var(--edge); margin-bottom: 10px; font-size: 13px; }
-  .pf b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pf span { color: var(--mut); font-size: 13px; }
-  .pf em { display: block; margin-top: 8px; padding: 7px; text-align: center; border-radius: 10px; background: var(--blue-btn); color: #fff; font: 600 13px var(--body); font-style: normal; }
+  .btn { display:inline-flex; align-items:center; justify-content:center; gap:10px; padding:14px 24px; border-radius:999px; font:600 16px var(--body); text-decoration:none;
+         background:var(--btn); color:var(--btn-ink); border:1px solid transparent; cursor:pointer; position:relative; overflow:hidden;
+         transition:transform .35s var(--spring), box-shadow .3s ease, background .25s ease; }
+  .btn:hover { transform:translateY(-3px); box-shadow:0 12px 28px rgba(0,0,0,.35); }
+  .btn:active { transform:scale(.96); }
+  .btn.ghost { background:var(--glass-hi); color:var(--ink); border-color:rgba(255,255,255,.26); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); }
+  .btn.ghost:hover { background:rgba(32,43,76,.9); }
+  .btn.small { padding:9px 18px; font-size:15px; }
+  .btn svg { flex:none; }
+  .btn.shine::after { content:""; position:absolute; top:0; bottom:0; width:40%; left:-60%; transform:skewX(-20deg); background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent); animation:shine 5s ease-in-out 2s infinite; }
+  @keyframes shine { 0%, 60% { left:-60%; } 100% { left:160%; } }
 
-  @media (prefers-reduced-motion: no-preference) {
-    .track u { animation: fill 1.8s cubic-bezier(.2,.7,.2,1) both; }
-    .track u.d2 { animation-delay: .5s; }
-    .track u.d3 { animation-delay: 1s; }
-    .s1 { animation: drift 14s ease-in-out infinite alternate; }
-    .s2 { animation: drift 11s ease-in-out infinite alternate-reverse; }
+  /* ---------- hero ---------- */
+  .hero { display:grid; grid-template-columns:1.02fr .98fr; gap:48px; align-items:center; padding:64px 0 48px; }
+  .badge { display:inline-flex; align-items:center; gap:9px; padding:7px 14px 7px 8px; border-radius:999px; font-size:14px; font-weight:500; color:#dfe6ff; margin:0 0 22px; }
+  .badge b { background:var(--mint); color:#04251c; border-radius:999px; padding:2px 9px; font:700 12px var(--body); letter-spacing:.04em; text-transform:uppercase; }
+  h1 { font:700 clamp(38px,6vw,66px)/1.02 var(--display); letter-spacing:-.035em; margin:0 0 22px; color:#fff; text-shadow:0 2px 24px rgba(0,0,0,.35); }
+  h1 em { font-style:normal; background:linear-gradient(100deg,#9fb4ff,#35d0a8 60%,#ffb36b); -webkit-background-clip:text; background-clip:text; color:transparent; background-size:200% 100%; animation:hue 8s ease-in-out infinite alternate; }
+  @keyframes hue { to { background-position:100% 0; } }
+  .lead { font-size:19px; color:#d0d7ea; text-shadow:0 1px 14px rgba(0,0,0,.55); max-width:33em; margin:0 0 30px; }
+  .cta { display:flex; flex-wrap:wrap; gap:12px; }
+  .fine { margin:18px 0 0; font-size:14.5px; color:#c4cce0; text-shadow:0 1px 12px rgba(0,0,0,.6); }
+  #mobilenote { display:none; margin:16px 0 0; padding:12px 16px; border-radius:16px; font-size:15px; background:var(--glass-hi); }
+  .hero-text > * { animation:fadeUp .9s var(--ease) both; }
+  .hero-text > :nth-child(2) { animation-delay:.08s; } .hero-text > :nth-child(3) { animation-delay:.16s; }
+  .hero-text > :nth-child(4) { animation-delay:.24s; } .hero-text > :nth-child(5) { animation-delay:.32s; } .hero-text > :nth-child(6) { animation-delay:.4s; }
+  @keyframes fadeUp { from { opacity:0; transform:translateY(22px); } to { opacity:1; transform:none; } }
+
+  /* ---------- live demo scene (everything in em, so it scales with its box) ---------- */
+  .sceneWrap { container-type:inline-size; width:min(100%,540px); margin-inline:auto; animation:fadeUp 1.1s var(--ease) .25s both; }
+  .scene { position:relative; width:100%; aspect-ratio:30/33.6; font-size:14px; font-size:calc(100cqw / 30); line-height:1.3; user-select:none; -webkit-user-select:none; }
+  .laptop { position:absolute; left:0; top:0; width:24em; }
+  .lscreen { height:15em; border-radius:1.2em 1.2em .5em .5em; background:linear-gradient(160deg,#0d1019,#07080c); border:.3em solid #2c3247; border-bottom-width:.55em; padding:.9em 1em; overflow:hidden;
+             box-shadow:0 2em 4em rgba(0,0,0,.5), inset 0 0 0 1px rgba(255,255,255,.04); display:flex; flex-direction:column; }
+  .lbase { height:.95em; margin:0 -1.3em; border-radius:0 0 1.4em 1.4em; background:linear-gradient(#444b63,#262a3a); box-shadow:0 .8em 1.6em rgba(0,0,0,.45); }
+  .ltop { display:flex; align-items:center; justify-content:space-between; gap:.6em; margin-bottom:.9em; }
+  .lbrand { display:flex; align-items:center; gap:.45em; font:700 .95em var(--display); }
+  .lbrand i { width:1.3em; height:1.3em; border-radius:.4em; background:linear-gradient(135deg,#5b7cff,#8b5cff); }
+  .pill { display:inline-flex; align-items:center; gap:.45em; font-size:.8em; color:#9aa1b2; padding:.25em .8em; border:1px solid rgba(255,255,255,.14); border-radius:999px; background:rgba(255,255,255,.03); white-space:nowrap;
+          transition:color .5s var(--ease), border-color .5s var(--ease), background .5s var(--ease); }
+  .pill b { width:.55em; height:.55em; border-radius:50%; background:#6b7285; transition:background .5s, box-shadow .5s; }
+  .pill.ok { color:#fff; border-color:rgba(61,220,151,.4); background:rgba(61,220,151,.08); }
+  .pill.ok b { background:#3ddc97; box-shadow:0 0 .8em #3ddc97; }
+  .pill.pop { animation:pop .6s var(--spring); }
+  @keyframes pop { 0% { transform:scale(.9); } 100% { transform:none; } }
+  .lk { font-size:.68em; letter-spacing:.1em; text-transform:uppercase; color:#9aa1b2; font-weight:600; margin-bottom:.6em; }
+  .lgrid { display:grid; grid-template-columns:repeat(3,1fr); gap:.7em; min-height:6.4em; align-content:start; }
+  .lt { border:1px solid rgba(255,255,255,.12); background:#12141b; border-radius:.8em; overflow:hidden; transition:opacity .4s ease, transform .5s var(--ease), box-shadow 1.4s ease, border-color 1.4s ease; }
+  .lt .art { aspect-ratio:4/3; }
+  .lt b { display:block; font:600 .72em/1.3 var(--body); padding:.5em .6em 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .lt small { display:block; font-size:.64em; color:#9aa1b2; padding:0 .8em .6em; }
+  .lt.land { border-color:#3ddc97; box-shadow:0 0 0 1px #3ddc97, 0 0 2.4em rgba(61,220,151,.45); }
+  .lt.hide { opacity:0; }
+  .lt.leaving { opacity:0; transform:scale(.85); }
+  .lstage { margin-top:auto; }
+  .lh { font:italic 600 1.45em/1.05 ui-serif,Georgia,"Times New Roman",serif; }
+  .lp { font-size:.72em; color:#9aa1b2; margin-top:.3em; }
+
+  .art { position:relative; overflow:hidden; }
+  .k1 { background:radial-gradient(circle at 68% 34%, #ffd27a 0 11%, transparent 12%), linear-gradient(180deg,#ff8a5b,#b44fd3 62%,#2b2a6b); }
+  .k2 { background:linear-gradient(135deg,#1e63ff,#27c6b5); }
+  .k2::after { content:""; position:absolute; left:50%; top:50%; width:0; height:0; margin:-.7em 0 0 -.4em; border-left:1.2em solid rgba(255,255,255,.92); border-top:.7em solid transparent; border-bottom:.7em solid transparent; }
+  .k3 { background:linear-gradient(135deg,#2a2f44,#161925); display:grid; place-items:center; }
+  .k3::after { content:"PDF"; font:800 1.1em var(--body); letter-spacing:.06em; color:#cbd3ea; padding:.25em .6em; border:.14em solid rgba(255,255,255,.3); border-radius:.4em; }
+  .k4 { background:linear-gradient(180deg,#8fd3ff 0 46%, transparent 46%), conic-gradient(from 200deg at 30% 100%, #2e8b6b 0 14%, transparent 14%), linear-gradient(180deg,transparent 46%,#2f9a74 46%,#176247); }
+  .k4::before { content:""; position:absolute; left:34%; bottom:0; width:60%; height:62%; background:#206e55; clip-path:polygon(0 100%,38% 12%,58% 52%,74% 28%,100% 100%); }
+
+  .phone2 { position:absolute; right:0; top:13.4em; width:11.8em; height:20.2em; border-radius:2.3em; padding:.5em; z-index:3;
+            background:linear-gradient(160deg,#3a4058,#1c1f2e); box-shadow:0 2.4em 4.4em rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.1); }
+  .pscreen { position:relative; height:100%; border-radius:1.9em; background:linear-gradient(170deg,#0e1119,#07080c); padding:1.5em .9em .8em; overflow:hidden; display:flex; flex-direction:column; align-items:center; text-align:center; }
+  .pscreen::before { content:""; position:absolute; top:.55em; left:50%; width:3.4em; height:.85em; margin-left:-1.7em; border-radius:1em; background:#000; }
+  .ppill { align-self:flex-end; }
+  .ph1 { font:italic 600 1.55em/1.1 ui-serif,Georgia,"Times New Roman",serif; margin:.5em 0 .5em; transition:opacity .25s ease, transform .35s var(--ease), filter .25s ease; }
+  .ph1.out { opacity:0; transform:translateY(-.4em); filter:blur(.2em); }
+  .pdeck { position:relative; width:9em; height:6.75em; flex:none; }
+  .pcard { position:absolute; inset:0; border-radius:1.1em; overflow:hidden; border:1px solid rgba(255,255,255,.22); touch-action:none; cursor:grab; visibility:hidden; will-change:transform;
+           box-shadow:0 1.1em 2.4em rgba(0,0,0,.55), 0 0 0 1px rgba(124,156,255,.18), 0 0 1.8em rgba(124,156,255,.25); transition:transform .55s var(--spring), box-shadow .3s ease; }
+  .pcard.on { visibility:visible; }
+  .pcard.drag { transition:box-shadow .3s ease; cursor:grabbing; }
+  .pcard .art { position:absolute; inset:0; }
+  .pcard i { position:absolute; left:0; right:0; bottom:0; padding:1.4em .7em .45em; font:600 .72em var(--body); font-style:normal; text-align:left; background:linear-gradient(transparent,rgba(0,0,0,.65)); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pcap { font-size:.72em; color:#9aa1b2; margin-top:1.1em; min-height:1.3em; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; transition:opacity .3s ease; }
+  .phint { display:flex; flex-direction:column; align-items:center; gap:.1em; margin-top:.5em; font-size:.74em; color:#f4f5f8; transition:opacity .35s ease; }
+  .phint svg { width:1.9em; height:1.9em; color:#7c9cff; animation:bob 1.4s ease-in-out infinite; }
+  @keyframes bob { 0%, 100% { transform:translateY(.25em); opacity:.5; } 50% { transform:translateY(-.3em); opacity:1; } }
+  .pflight { position:absolute; left:.7em; right:.7em; bottom:.7em; display:flex; gap:.6em; align-items:center; padding:.5em; border-radius:.9em; background:#12141b; border:1px solid rgba(255,255,255,.14); text-align:left;
+             opacity:0; transform:translateY(1em) scale(.95); transition:opacity .4s ease, transform .55s var(--spring), border-color .5s ease; }
+  .pflight.on { opacity:1; transform:none; }
+  .pflight.done { border-color:rgba(61,220,151,.45); }
+  .pflight .th { width:2.3em; height:2.3em; border-radius:.5em; flex:none; }
+  .pflight .tx { flex:1; min-width:0; }
+  .pflight b { display:block; font:600 .68em var(--body); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pflight small { display:block; font-size:.6em; color:#9aa1b2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; transition:color .4s; }
+  .pflight.done small { color:#3ddc97; }
+  .pflight .bar { height:.3em; border-radius:9em; background:rgba(255,255,255,.14); margin-top:.35em; overflow:hidden; }
+  .pflight .bar u { display:block; height:100%; width:0; border-radius:9em; background:linear-gradient(90deg,#5b7cff,#8b5cff); transition:background .4s; text-decoration:none; }
+  .pflight.done .bar u { background:#3ddc97; }
+  .fly { position:absolute; z-index:5; border-radius:1.1em; overflow:hidden; pointer-events:none; border:1px solid rgba(255,255,255,.25); will-change:transform; box-shadow:0 1.2em 3em rgba(0,0,0,.5), 0 0 3em rgba(124,156,255,.5); }
+  .fly .art { position:absolute; inset:0; }
+  .trail { position:absolute; z-index:4; width:.9em; height:.9em; margin:-.45em 0 0 -.45em; border-radius:50%; background:radial-gradient(#9fb4ff,transparent 70%); pointer-events:none; }
+  .scene-cap { text-align:center; font-size:14px; color:var(--mut); margin:14px 0 0; }
+  @media (hover:none) { .scene-cap .drag { display:none; } }
+
+  /* ---------- sections ---------- */
+  section { padding:56px 0; }
+  .eyebrow { display:inline-block; font:600 13px var(--body); letter-spacing:.12em; text-transform:uppercase; color:#9fb4ff; margin:0 0 12px; }
+  h2 { font:700 clamp(30px,4.2vw,46px)/1.08 var(--display); letter-spacing:-.03em; margin:0 0 14px; }
+  .sub { color:var(--mut); max-width:36em; margin:0 0 34px; }
+  h3 { font:700 21px/1.2 var(--display); letter-spacing:-.015em; margin:0 0 8px; }
+  .ico { width:46px; height:46px; border-radius:14px; display:grid; place-items:center; margin-bottom:18px; background:var(--glass-hi); border:1px solid rgba(255,255,255,.22); color:#dfe6ff; transition:transform .5s var(--spring), background .3s ease; }
+  .card:hover .ico { transform:translateY(-3px) rotate(-6deg) scale(1.06); background:rgba(47,91,255,.35); }
+
+  /* stats */
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); border-radius:30px; overflow:hidden; }
+  .stats div { padding:28px 24px; text-align:left; }
+  .stats div + div { border-left:1px solid var(--line); }
+  .stats strong { display:block; font:700 clamp(30px,4vw,44px)/1 var(--display); letter-spacing:-.03em; }
+  .stats strong small { font-size:.45em; font-weight:600; margin-left:.25em; color:#9fb4ff; letter-spacing:0; }
+  .stats div > span { display:block; margin-top:8px; color:var(--mut); font-size:14.5px; line-height:1.4; }
+
+  /* feature grid */
+  .bento { display:grid; grid-template-columns:repeat(6,1fr); gap:18px; }
+  .card { border-radius:28px; padding:28px; transition:transform .5s var(--ease), border-color .3s ease; }
+  @media (hover:hover) { .card:hover { transform:translateY(-5px); border-color:rgba(160,180,255,.4); } }
+  .card p { margin:0; color:var(--mut); font-size:16px; }
+  .c3 { grid-column:span 3; } .c2 { grid-column:span 2; } .c6 { grid-column:span 6; }
+  .card.wide { display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap; }
+  .card.wide > div { flex:1 1 320px; }
+  .flickdemo { margin-top:22px; height:70px; position:relative; border-radius:18px; background:rgba(255,255,255,.04); border:1px dashed rgba(255,255,255,.18); overflow:hidden; }
+  .flickdemo i { position:absolute; left:50%; bottom:10px; width:54px; height:40px; margin-left:-27px; border-radius:10px; background:linear-gradient(135deg,#ff8a5b,#b44fd3); box-shadow:0 8px 20px rgba(0,0,0,.4); animation:flickup 3.2s var(--ease) infinite; }
+  @keyframes flickup { 0%, 15% { transform:translateY(0) scale(1); opacity:1; } 55% { transform:translateY(-90px) scale(.7) rotate(8deg); opacity:0; } 56%, 100% { transform:translateY(0) scale(1); opacity:0; } 85% { opacity:1; } 100% { opacity:1; } }
+  .flickdemo span { position:absolute; right:14px; top:50%; transform:translateY(-50%); font-size:13px; color:var(--mut); }
+
+  /* steps */
+  .steps { display:grid; grid-template-columns:repeat(4,1fr); gap:18px; counter-reset:s; }
+  .steps article { padding:26px; border-radius:28px; }
+  .steps article:nth-child(2) { margin-top:22px; } .steps article:nth-child(3) { margin-top:44px; } .steps article:nth-child(4) { margin-top:66px; }
+  .steps p { margin:0; color:var(--mut); font-size:15.5px; }
+  .num { width:38px; height:38px; border-radius:50%; display:grid; place-items:center; margin-bottom:16px; background:var(--btn); color:var(--btn-ink); font:700 16px var(--display); transition:transform .5s var(--spring); }
+  .steps article:hover .num { transform:scale(1.15) rotate(-8deg); }
+
+  /* speed */
+  .speed { display:grid; grid-template-columns:1fr 1fr; gap:36px; align-items:center; }
+  .lanes { border-radius:30px; padding:26px 24px 22px; }
+  .lanehead { display:flex; justify-content:space-between; font:600 13px var(--body); letter-spacing:.08em; text-transform:uppercase; color:var(--mut); margin-bottom:14px; }
+  .lane { position:relative; height:16px; margin-bottom:10px; border-radius:99px; background:rgba(255,255,255,.07); overflow:hidden; }
+  .lane i { position:absolute; top:3px; left:-12%; width:14%; height:10px; border-radius:99px; background:linear-gradient(90deg,transparent,#7c9cff); animation:flow 2.2s linear infinite; animation-delay:calc(var(--o) * -1s); }
+  .lane i:nth-child(2) { animation-delay:calc(var(--o) * -1s - .75s); } .lane i:nth-child(3) { animation-delay:calc(var(--o) * -1s - 1.5s); }
+  .lane:nth-child(odd) i { background:linear-gradient(90deg,transparent,#35d0a8); }
+  @keyframes flow { to { left:112%; } }
+  .lanefoot { margin:14px 0 0; text-align:center; color:var(--mut); font-size:14.5px; }
+  .lanefoot b { color:#fff; }
+  .tips { display:grid; gap:12px; margin-top:6px; }
+  .tip { display:flex; gap:14px; align-items:flex-start; padding:16px 18px; border-radius:20px; }
+  .tip svg { flex:none; margin-top:2px; color:#9fb4ff; }
+  .tip b { display:block; font-weight:600; }
+  .tip span { color:var(--mut); font-size:15px; }
+  .note { margin:18px 0 0; color:#c4cce0; font-size:14.5px; }
+
+  /* download + faq */
+  .get { border-radius:36px; padding:clamp(28px,5vw,56px); text-align:center; }
+  .get .sub { margin-inline:auto; }
+  .get .cta { justify-content:center; }
+  details { text-align:left; max-width:680px; margin:14px auto 0; border-radius:18px; background:var(--glass-hi); border:1px solid var(--edge); transition:border-color .3s ease, background .3s ease; }
+  details[open] { border-color:rgba(160,180,255,.4); }
+  details:first-of-type { margin-top:34px; }
+  summary { cursor:pointer; padding:16px 20px; font-weight:600; font-size:16px; list-style:none; display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  summary::-webkit-details-marker { display:none; }
+  summary::after { content:"+"; flex:none; font:500 22px/1 var(--body); color:#d3daec; transition:transform .45s var(--spring); }
+  details[open] summary::after { transform:rotate(135deg); }
+  details .body { overflow:hidden; }
+  details p { margin:0; padding:0 20px 18px; color:var(--mut); font-size:15.5px; }
+
+  footer { padding:36px 0 48px; text-align:center; color:var(--mut); font-size:14px; }
+  footer a { margin:0 8px; color:#d3daec; transition:color .2s; }
+  footer a:hover { color:#fff; }
+
+  @media (max-width:900px) {
+    .hero { grid-template-columns:1fr; gap:36px; padding-top:36px; }
+    .stats { grid-template-columns:repeat(2,1fr); }
+    .stats div:nth-child(3) { border-left:0; } .stats div:nth-child(n+3) { border-top:1px solid var(--line); }
+    .c3, .c2 { grid-column:span 6; }
+    .steps { grid-template-columns:repeat(2,1fr); }
+    .steps article:nth-child(n) { margin-top:0; }
+    .speed { grid-template-columns:1fr; }
+    .nav li:not(:last-child):not(.keep) { display:none; }
   }
-  @keyframes fill { from { width: 0; } }
-  @keyframes drift { to { transform: translateY(26px); } }
-
-  /* Sections */
-  section { padding: 56px 0; }
-  h2 { font: 700 clamp(30px, 4vw, 44px)/1.08 var(--display); letter-spacing: -.03em; margin: 0 0 14px; }
-  .sub { color: var(--mut); max-width: 34em; margin: 0 0 32px; }
-
-  .strip { display: grid; grid-template-columns: repeat(3, 1fr); border-radius: 30px; overflow: hidden; }
-  .strip article { padding: 34px 30px 36px; }
-  .strip article + article { border-left: 1px solid var(--line); }
-  .ico { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; margin-bottom: 18px; background: var(--glass-hi); border: 1px solid rgba(255,255,255,.22); color: #dfe6ff; }
-  h3 { font: 700 21px/1.2 var(--display); letter-spacing: -.015em; margin: 0 0 8px; }
-  .strip p, .steps p { margin: 0; color: var(--mut); font-size: 16px; }
-
-  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
-  .steps article { padding: 28px; border-radius: 28px; }
-  .steps article:nth-child(2) { margin-top: 28px; }
-  .steps article:nth-child(3) { margin-top: 56px; }
-  .num { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 16px; background: var(--btn); color: var(--btn-ink); font: 700 16px var(--display); }
-
-  .get { border-radius: 36px; padding: clamp(28px, 5vw, 56px); text-align: center; }
-  .get .sub { margin-inline: auto; }
-  .get .cta { justify-content: center; }
-  details { text-align: left; max-width: 640px; margin: 14px auto 0; border-radius: 18px; background: var(--glass-hi); border: 1px solid var(--edge); }
-  details:first-of-type { margin-top: 34px; }
-  summary { cursor: pointer; padding: 16px 20px; font-weight: 600; font-size: 16px; list-style: none; display: flex; justify-content: space-between; gap: 12px; }
-  summary::-webkit-details-marker { display: none; }
-  summary::after { content: "+"; font: 500 22px/1 var(--body); color: #d3daec; }
-  details[open] summary::after { content: "\2212"; }
-  details p { margin: 0; padding: 0 20px 18px; color: var(--mut); font-size: 15.5px; }
-
-  footer { padding: 36px 0 48px; text-align: center; color: var(--mut); font-size: 14px; }
-  footer a { margin: 0 8px; color: #d3daec; }
-  footer a:hover { color: #fff; }
-
-  @media (max-width: 900px) {
-    .hero { grid-template-columns: 1fr; gap: 40px; padding-top: 44px; }
-    .scene { min-height: 440px; max-width: 520px; }
-    .strip, .steps { grid-template-columns: 1fr; }
-    .strip article + article { border-left: 0; border-top: 1px solid var(--line); }
-    .steps article:nth-child(n) { margin-top: 0; }
-    .nav li:not(:last-child) { display: none; }
+  @media (max-width:560px) {
+    .btn { width:100%; }
+    .nav .btn { width:auto; }
+    .nav { padding:8px 8px 8px 14px; } .brand { font-size:18px; }
+    .nav li.gh { display:none; }
+    .steps { grid-template-columns:1fr; }
+    .stats strong { font-size:30px; } .stats div { padding:22px 18px; }
+    .card { padding:24px 22px; }
   }
-  @media (max-width: 480px) {
-    .win { width: 92%; } .phone { width: 58%; min-width: 0; }
-    .btn { width: 100%; }
-    .nav { padding: 8px 8px 8px 14px; }
-    .brand { font-size: 18px; }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; }
+    .js .rv { opacity:1; transform:none; filter:none; }
   }
 </style>
 </head>
@@ -158,7 +288,7 @@
 <div class="shapes" aria-hidden="true"><i class="s1"></i><i class="s2"></i><i class="s3"></i><i class="s4"></i></div>
 
 <div class="wrap">
-  <nav class="nav glass" aria-label="Main">
+  <nav class="nav glass" id="nav" aria-label="Main">
     <a class="brand" href="#top" id="top">
       <span class="mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-4-4M19 16H5l4 4"/></svg></span>
       OfflineDrop
@@ -166,17 +296,19 @@
     <ul>
       <li><a href="#features">Features</a></li>
       <li><a href="#how">How it works</a></li>
-      <li><a href="#download">Download</a></li>
-      <li><a class="btn small" href="https://github.com/Modred14/phone-to-laptop">GitHub</a></li>
+      <li><a href="#speed">Speed</a></li>
+      <li class="keep"><a class="btn small" href="#download">Download</a></li>
+      <li class="gh"><a class="btn ghost small" href="https://github.com/Modred14/phone-to-laptop">GitHub</a></li>
     </ul>
   </nav>
 
   <header class="hero">
-    <div>
-      <h1>Move files between your phone and laptop. No internet needed.</h1>
-      <p class="lead">Send photos, videos and documents both ways over your own Wi‑Fi or phone hotspot. Scan a code, pick your files, done.</p>
+    <div class="hero-text">
+      <p class="badge glass"><b>New</b> Flick to send, faster transfers</p>
+      <h1>Flick a file from your phone to your laptop. <em>No internet needed.</em></h1>
+      <p class="lead">Pick your photos, videos or documents, swipe the card up or flick your phone, and they land on your computer over your own Wi‑Fi or hotspot. Works the other way too.</p>
       <div class="cta">
-        <a class="btn" id="primary" href="/OfflineDrop-Windows.exe" download>
+        <a class="btn shine" id="primary" href="/OfflineDrop-Windows.exe" download>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
           <span id="primaryText">Download for Windows</span>
         </a>
@@ -188,54 +320,126 @@
       <p class="glass" id="mobilenote">You’re on a phone. Open this page on your laptop to download the app.</p>
     </div>
 
-    <div class="scene" aria-hidden="true">
-      <div class="win glass">
-        <div class="dots"><i></i><i></i><i></i><span>OfflineDrop</span></div>
-        <p class="lbl">Send to phone</p>
-        <div class="row"><div class="rn"><b>Holiday-video.mp4</b><span>412 MB</span></div><div class="track"><u style="--to:100%"></u></div><small>Sent</small></div>
-        <div class="row"><div class="rn"><b>IMG_6537.dng</b><span>18.3 MB</span></div><div class="track"><u class="d2" style="--to:100%"></u></div><small>Sent</small></div>
-        <div class="row"><div class="rn"><b>Resume.pdf</b><span>1.2 MB</span></div><div class="track"><u class="go d3" style="--to:64%"></u></div><small>64%</small></div>
+    <div>
+      <div class="sceneWrap">
+        <div class="scene" id="scene" aria-hidden="true">
+          <div class="laptop">
+            <div class="lscreen">
+              <div class="ltop"><span class="lbrand"><i></i>OfflineDrop</span><span class="pill" id="lpill"><b></b><em id="lpillText" style="font-style:normal">Waiting for your phone…</em></span></div>
+              <div class="lk">Received from phone</div>
+              <div class="lgrid" id="lgrid"></div>
+                          </div>
+            <div class="lbase"></div>
+          </div>
+          <div class="phone2" id="phone2">
+            <div class="pscreen">
+              <span class="pill ok ppill" id="ppill"><b></b>Connected</span>
+              <div class="ph1" id="ph1">Ready.</div>
+              <div class="pdeck" id="pdeck"><div class="pcard" id="pcard"></div></div>
+              <div class="pcap" id="pcap"></div>
+              <div class="phint" id="phint">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14l6-6 6 6"/></svg>
+                <span>Swipe up, or flick your phone</span>
+              </div>
+              <div class="pflight" id="pflight"><div class="th art" id="pth"></div><div class="tx"><b id="pfn"></b><div class="bar"><u id="pbar"></u></div><small id="pfs"></small></div></div>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="phone glass">
-        <p class="lbl">Files from laptop</p>
-        <div class="pf"><b>Holiday-video.mp4</b><span>412 MB</span><em>Download</em></div>
-        <div class="pf"><b>IMG_6537.dng</b><span>18.3 MB</span><em>Download</em></div>
-      </div>
+      <p class="scene-cap"><span class="drag">Try it: drag the card up. </span>It plays by itself too.</p>
     </div>
   </header>
 
+  <section style="padding-top:8px">
+    <div class="stats glass rv" id="stats">
+      <div><strong><span data-count="5">5</span></strong><span>connections working at once on every big file</span></div>
+      <div><strong><span data-count="6" data-dec="0">6</span><small>Gbps</small></strong><span>speed the app itself reached in our test. Your Wi‑Fi sets the real limit</span></div>
+      <div><strong><span data-count="0">0</span><small>bytes</small></strong><span>sent through the internet. Everything stays on your network</span></div>
+      <div><strong><span data-count="1">1</span><small>flick</small></strong><span>from picking a file to it landing on the other device</span></div>
+    </div>
+  </section>
+
   <section id="features">
-    <div class="strip glass">
-      <article>
+    <p class="eyebrow rv">Features</p>
+    <h2 class="rv">Built to feel instant</h2>
+    <p class="sub rv" style="--d:.06s">Fewer taps, faster transfers, and nothing leaves your own network.</p>
+    <div class="bento">
+      <article class="card glass spot c3 rv">
+        <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></div>
+        <h3>Flick to send</h3>
+        <p>Pick your files and a card appears. Swipe it up, or flick your phone, and it flies to the laptop. On the laptop, flick the card with your mouse to send the other way.</p>
+        <div class="flickdemo" aria-hidden="true"><i></i><span>swipe up or flick</span></div>
+      </article>
+      <article class="card glass spot c3 rv" style="--d:.08s">
+        <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z"/></svg></div>
+        <h3>Fast, up to your Wi‑Fi’s limit</h3>
+        <p>Big files are cut into chunks, sent over five connections at once and written straight to disk. On one laptop core the app itself moved over 6 Gbps, so the network is the only thing slowing you down.</p>
+        <p style="margin-top:14px"><a href="#speed" style="color:#9fb4ff;font-weight:600">How to get the best speed →</a></p>
+      </article>
+      <article class="card glass spot c2 rv">
         <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h15l-4-4M20 15H5l4 4"/></svg></div>
         <h3>Works both ways</h3>
-        <p>Send from your phone to your laptop, or share files from your laptop and download them on your phone.</p>
+        <p>Send from your phone to your laptop, or throw files from your laptop and save them on your phone.</p>
       </article>
-      <article>
+      <article class="card glass spot c2 rv" style="--d:.08s">
         <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01M4 4l16 16"/></svg></div>
         <h3>No internet needed</h3>
-        <p>Files travel over your own Wi‑Fi or hotspot. Nothing is uploaded to a server or stored in the cloud.</p>
+        <p>Files travel over your own Wi‑Fi or hotspot, encrypted with HTTPS. Nothing is uploaded to a server or stored in the cloud.</p>
       </article>
-      <article>
-        <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg></div>
-        <h3>Free and open source</h3>
-        <p>No account and no ads. The code is public on GitHub for anyone to read and improve.</p>
+      <article class="card glass spot c2 rv" style="--d:.16s">
+        <div class="ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="11" r="2"/><path d="M21 16l-5-5-8 8"/></svg></div>
+        <h3>See it land</h3>
+        <p>Live connection status, photo and video previews as files arrive, and a button to open the file in its folder.</p>
+      </article>
+      <article class="card glass spot c6 wide rv">
+        <div>
+          <h3>Free and open source</h3>
+          <p>No account and no ads. The code is public on GitHub for anyone to read and improve.</p>
+        </div>
+        <a class="btn ghost" href="https://github.com/Modred14/phone-to-laptop">View on GitHub</a>
       </article>
     </div>
   </section>
 
   <section id="how">
-    <h2>Three steps, nothing to set up</h2>
-    <p class="sub">If you can scan a QR code, you can use OfflineDrop.</p>
+    <p class="eyebrow rv">How it works</p>
+    <h2 class="rv">Four steps, nothing to set up</h2>
+    <p class="sub rv" style="--d:.06s">If you can scan a QR code, you can use OfflineDrop.</p>
     <div class="steps">
-      <article class="glass"><div class="num">1</div><h3>Open the app</h3><p>A window appears with a QR code and an address for your phone.</p></article>
-      <article class="glass"><div class="num">2</div><h3>Join the same network</h3><p>Use the same Wi‑Fi on both devices, or turn on your phone’s hotspot and connect your laptop to it.</p></article>
-      <article class="glass"><div class="num">3</div><h3>Scan and send</h3><p>Scan the code with your phone’s camera, choose your files and tap Send.</p></article>
+      <article class="glass spot rv"><div class="num">1</div><h3>Open the app</h3><p>A window appears with a QR code and an address for your phone. Your browser opens the laptop page.</p></article>
+      <article class="glass spot rv" style="--d:.08s"><div class="num">2</div><h3>Join the same network</h3><p>Use the same Wi‑Fi on both devices, or turn on your phone’s hotspot and connect your laptop to it.</p></article>
+      <article class="glass spot rv" style="--d:.16s"><div class="num">3</div><h3>Scan and accept once</h3><p>Scan the code. The first time, your phone shows a security warning for your own laptop. Tap Advanced, then Proceed.</p></article>
+      <article class="glass spot rv" style="--d:.24s"><div class="num">4</div><h3>Pick and flick</h3><p>Choose your files and swipe the card up or flick your phone. They land on the laptop with a preview.</p></article>
+    </div>
+  </section>
+
+  <section id="speed">
+    <div class="speed">
+      <div>
+        <p class="eyebrow rv">Speed</p>
+        <h2 class="rv">As fast as your Wi‑Fi allows</h2>
+        <p class="sub rv" style="--d:.06s;margin-bottom:22px">OfflineDrop is built so the app never holds your network back. Here is how to get the most out of it.</p>
+        <div class="tips">
+          <div class="tip glass rv" style="--d:.1s"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01"/></svg><div><b>Use 5 GHz Wi‑Fi</b><span>On an iPhone hotspot, turn off Maximize Compatibility. It forces slow 2.4 GHz.</span></div></div>
+          <div class="tip glass rv" style="--d:.18s"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><div><b>Stay close to the router</b><span>Distance and walls cost more speed than anything else.</span></div></div>
+          <div class="tip glass rv" style="--d:.26s"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v6m6-6v6M7 9h10v4a5 5 0 0 1-10 0V9zM12 18v3"/></svg><div><b>Or use a cable</b><span>USB tethering or a USB‑C Ethernet adapter gives wired speeds.</span></div></div>
+        </div>
+        <p class="note rv">Real phone Wi‑Fi usually lands between 200 Mbps and 1 Gbps. Going past 1 Gbps needs Wi‑Fi 6 or better up close, or a cable.</p>
+      </div>
+      <div class="lanes glass rv" style="--d:.1s" aria-hidden="true">
+        <div class="lanehead"><span>Phone</span><span>Laptop</span></div>
+        <div class="lane" style="--o:0"><i></i><i></i><i></i></div>
+        <div class="lane" style="--o:.35"><i></i><i></i><i></i></div>
+        <div class="lane" style="--o:.7"><i></i><i></i><i></i></div>
+        <div class="lane" style="--o:1.05"><i></i><i></i><i></i></div>
+        <div class="lane" style="--o:1.4"><i></i><i></i><i></i></div>
+        <p class="lanefoot"><b>5 streams</b> · 8 MB chunks · written straight to disk</p>
+      </div>
     </div>
   </section>
 
   <section id="download">
-    <div class="get glass">
+    <div class="get glass rv">
       <h2>Get OfflineDrop</h2>
       <p class="sub">Free for Windows and Mac. You only need the internet to download it.</p>
       <div class="cta">
@@ -245,15 +449,23 @@
 
       <details>
         <summary>Windows says the app is blocked or unsafe</summary>
-        <p>OfflineDrop isn’t signed with a paid certificate yet, so Windows may warn you. Click More info, then Run anyway, and choose Allow if asked about network access. If Smart App Control blocks it without a way to continue, install Python, download server.py from GitHub and run “python server.py” instead.</p>
+        <div class="body"><p>OfflineDrop isn’t signed with a paid certificate yet, so Windows may warn you. Click More info, then Run anyway, and choose Allow if asked about network access. If Smart App Control blocks it without a way to continue, install Python, download server.py from GitHub and run “python server.py” instead.</p></div>
       </details>
       <details>
         <summary>Using a Mac</summary>
-        <p>Unzip the download, right-click OfflineDrop, choose Open, then Open again. If it still won’t start, go to System Settings, Privacy &amp; Security and choose Open Anyway.</p>
+        <div class="body"><p>Unzip the download, right-click OfflineDrop, choose Open, then Open again. If it still won’t start, go to System Settings, Privacy &amp; Security and choose Open Anyway.</p></div>
+      </details>
+      <details>
+        <summary>Why does my phone show a security warning?</summary>
+        <div class="body"><p>Phones only let a web page use the motion sensor on a secure (https) page, which is what makes flicking work. OfflineDrop makes its own certificate for your laptop, and since no public authority signed it, the phone asks you to confirm. It is your own laptop, so tap Advanced, then Proceed. You only do this once per network. If you skip it, the plain link still works with swipe instead of flick.</p></div>
+      </details>
+      <details>
+        <summary>My iPhone asks to allow motion</summary>
+        <div class="body"><p>iPhones always ask before a website can read the motion sensor. Tap Allow once and flicking stays on. If you say no, swiping the card up still works.</p></div>
       </details>
       <details>
         <summary>Is it safe to leave open?</summary>
-        <p>While the app is running, anyone on the same network can send you files or download what you share. Use it on your home Wi‑Fi or your own hotspot, not on public Wi‑Fi, and close it when you’re done.</p>
+        <div class="body"><p>While the app is running, anyone on the same network can send you files or download what you share. Use it on your home Wi‑Fi or your own hotspot, not on public Wi‑Fi, and close it when you’re done.</p></div>
       </details>
     </div>
   </section>
@@ -281,7 +493,9 @@
     }
     if (isPhone) document.getElementById("mobilenote").style.display = "block";
   })();
+</script>
 
+<script>
   // Anonymous visit + download-click counting (see netlify/functions/track.mjs).
   // Never throws and never blocks the page; skipped for Do Not Track / Global Privacy Control.
   (function () {
@@ -320,6 +534,220 @@
       });
     } catch (e) { /* analytics must never break the page */ }
   })();
+</script>
+
+<script>
+(function () {
+  "use strict";
+  var reduced = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var $ = function (id) { return document.getElementById(id); };
+  var EASE = "cubic-bezier(.22,1,.36,1)";
+
+  /* ---------- nav: tighten on scroll, highlight the section in view, parallax ---------- */
+  var nav = $("nav"), sy = 0, ticking = false;
+  function onScroll() {
+    if (ticking) return; ticking = true;
+    requestAnimationFrame(function () {
+      sy = window.pageYOffset || 0; ticking = false;
+      nav.classList.toggle("scrolled", sy > 12);
+      if (!reduced) document.documentElement.style.setProperty("--sy", sy.toFixed(0));
+    });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true }); onScroll();
+
+  var links = {}; [].forEach.call(document.querySelectorAll(".nav li a[href^='#']"), function (a) { links[a.getAttribute("href").slice(1)] = a; });
+  if ("IntersectionObserver" in window) {
+    var spy = new IntersectionObserver(function (es) {
+      es.forEach(function (e) { var a = links[e.target.id]; if (a && !a.classList.contains("btn")) a.classList.toggle("on", e.isIntersecting); });
+    }, { rootMargin: "-40% 0px -55% 0px" });
+    ["features", "how", "speed"].forEach(function (id) { var el = $(id); if (el) spy.observe(el); });
+  }
+
+  /* ---------- reveal on scroll + count-up numbers ---------- */
+  function countUp(el) {
+    var to = parseFloat(el.getAttribute("data-count")), dec = +(el.getAttribute("data-dec") || 0);
+    if (reduced || !isFinite(to) || to === 0) { el.textContent = to.toFixed(dec); return; }
+    var t0 = performance.now(), dur = 1400;
+    (function step(now) {
+      var p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 4);
+      el.textContent = (to * e).toFixed(dec); if (p < 1) requestAnimationFrame(step);
+    })(t0);
+  }
+  var rvs = [].slice.call(document.querySelectorAll(".rv"));
+  function show(el) { el.classList.add("in"); [].forEach.call(el.querySelectorAll("[data-count]"), countUp); }
+  if ("IntersectionObserver" in window && !reduced) {
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) { if (e.isIntersecting) { show(e.target); io.unobserve(e.target); } });
+    }, { threshold: .15, rootMargin: "0px 0px -6% 0px" });
+    rvs.forEach(function (el) { io.observe(el); });
+  } else rvs.forEach(show);
+
+  /* ---------- soft light follows the pointer on glass cards ---------- */
+  if (window.matchMedia && matchMedia("(hover:hover)").matches) {
+    document.addEventListener("pointermove", function (e) {
+      var c = e.target.closest && e.target.closest(".spot"); if (!c) return;
+      var r = c.getBoundingClientRect();
+      c.style.setProperty("--mx", (e.clientX - r.left) + "px"); c.style.setProperty("--my", (e.clientY - r.top) + "px");
+    }, { passive: true });
+  }
+
+  /* ---------- FAQ: smooth open and close ---------- */
+  [].forEach.call(document.querySelectorAll("details"), function (d) {
+    var sum = d.querySelector("summary"), body = d.querySelector(".body"), busy = false;
+    sum.addEventListener("click", function (e) {
+      if (reduced || !body || !body.animate) return;
+      e.preventDefault(); if (busy) return; busy = true;
+      var done = function () { busy = false; body.style.height = ""; };
+      if (d.open) {
+        var h = body.offsetHeight;
+        body.animate([{ height: h + "px", opacity: 1 }, { height: "0px", opacity: 0 }], { duration: 380, easing: EASE }).onfinish = function () { d.open = false; done(); };
+      } else {
+        d.open = true; var h2 = body.offsetHeight;
+        body.animate([{ height: "0px", opacity: 0 }, { height: h2 + "px", opacity: 1 }], { duration: 480, easing: EASE }).onfinish = done;
+      }
+    });
+  });
+
+  /* ---------- the hero demo: a card is flicked from the phone and lands on the laptop ---------- */
+  var scene = $("scene"), lgrid = $("lgrid"), pcard = $("pcard"), pdeck = $("pdeck");
+  var ITEMS = [
+    { n: "Beach-sunset.jpg", s: "3.2 MB", k: "k1", d: "3.2 MB in 0.1 s", v: "0.1 s" },
+    { n: "Holiday.mp4", s: "412 MB", k: "k2", d: "412 MB in 5.8 s" },
+    { n: "Resume.pdf", s: "1.2 MB", k: "k3", d: "1.2 MB in 0.1 s" },
+    { n: "IMG_6537.dng", s: "18 MB", k: "k4", d: "18 MB in 0.4 s" }
+  ];
+  var running = false, waiters = [], dragging = false, throwResolve = null, userDx = 0, idx = 0;
+  function setRunning(v) { running = v; if (v) waiters.splice(0).forEach(function (f) { f(); }); }
+  function gate() { return running ? Promise.resolve() : new Promise(function (r) { waiters.push(r); }); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }).then(gate); }
+  function animate(el, kf, opt) { return el.animate ? el.animate(kf, opt) : { finished: Promise.resolve(), onfinish: null }; }
+
+  function tileEl(it) {
+    var t = document.createElement("div"); t.className = "lt hide";
+    t.innerHTML = '<div class="art ' + it.k + '"></div><b></b><small></small>';
+    t.querySelector("b").textContent = it.n; t.querySelector("small").textContent = it.s;
+    return t;
+  }
+  function flipGrid(mutate) {
+    var before = new Map([].map.call(lgrid.children, function (c) { return [c, c.getBoundingClientRect()]; }));
+    mutate();
+    [].forEach.call(lgrid.children, function (c) {
+      var b = before.get(c); if (!b || !c.animate) return;
+      var a = c.getBoundingClientRect(), dx = b.left - a.left, dy = b.top - a.top;
+      if (dx || dy) c.animate([{ transform: "translate(" + dx + "px," + dy + "px)" }, { transform: "none" }], { duration: 600, easing: EASE });
+    });
+  }
+  function pop(el) { el.classList.remove("pop"); void el.offsetWidth; el.classList.add("pop"); }
+  function setHead(t) {
+    var h = $("ph1"); if (h.textContent === t) return;
+    h.classList.add("out"); setTimeout(function () { h.textContent = t; h.classList.remove("out"); }, 220);
+  }
+  function showCard(it) {
+    pcard.innerHTML = '<div class="art ' + it.k + '"></div><i></i>'; pcard.querySelector("i").textContent = it.n;
+    pcard.style.transform = ""; pcard.style.visibility = ""; pcard.className = "pcard on";
+    $("pcap").textContent = it.s + "  ·  ready"; $("phint").style.opacity = 1; $("pcap").style.opacity = 1;
+    setHead("Ready.");
+    animate(pcard, [{ opacity: 0, transform: "translateY(3em) scale(.78) rotate(-5deg)" }, { opacity: 1, transform: "none" }], { duration: 750, easing: "cubic-bezier(.34,1.56,.64,1)" });
+  }
+  function waitForThrow(ms) {
+    return new Promise(function (res) {
+      throwResolve = res;
+      (async function () { await sleep(ms); while (dragging) await sleep(200); res("auto"); })();
+    });
+  }
+
+  async function doThrow(it, dx) {
+    var sr = scene.getBoundingClientRect(), cr = pcard.getBoundingClientRect();
+    // place the real tile (invisible) so we know exactly where the card should land
+    var tile = tileEl(it);
+    flipGrid(function () {
+      lgrid.insertBefore(tile, lgrid.firstChild);
+    });
+    var tr = tile.querySelector(".art").getBoundingClientRect();
+    var fly = document.createElement("div"); fly.className = "fly";
+    fly.innerHTML = '<div class="art ' + it.k + '"></div>';
+    fly.style.cssText = "left:" + (cr.left - sr.left) + "px;top:" + (cr.top - sr.top) + "px;width:" + cr.width + "px;height:" + cr.height + "px;";
+    scene.appendChild(fly);
+    pcard.style.visibility = "hidden"; pcard.classList.remove("on"); pcard.getAnimations && pcard.getAnimations().forEach(function (a) { a.cancel(); });
+    $("phint").style.opacity = 0; $("pcap").style.opacity = 0; setHead("Throw another one.");
+
+    var tx = (tr.left + tr.width / 2) - (cr.left + cr.width / 2), ty = (tr.top + tr.height / 2) - (cr.top + cr.height / 2);
+    var s = tr.width / cr.width, startX = dx * .4;
+    // phone side: sending row appears and fills while the card is in flight
+    var fl = $("pflight"); fl.className = "pflight on"; $("pth").className = "th art " + it.k;
+    $("pfn").textContent = it.n; $("pfs").textContent = "Sending…"; $("pbar").style.transition = "none"; $("pbar").style.width = "0";
+    void $("pbar").offsetWidth; $("pbar").style.transition = "width 1.3s linear"; $("pbar").style.width = "100%";
+
+    var anim = animate(fly, [
+      { transform: "translate(" + startX + "px,0) scale(1) rotate(0deg)", opacity: 1, offset: 0 },
+      { transform: "translate(" + (startX + (tx - startX) * .35) + "px," + (ty * .25 - cr.height * .9) + "px) scale(" + (1 + (s - 1) * .25) + ") rotate(-6deg)", opacity: 1, offset: .38 },
+      { transform: "translate(" + tx + "px," + ty + "px) scale(" + s + ") rotate(0deg)", opacity: 1, offset: 1 }
+    ], { duration: reduced ? 1 : 950, easing: "cubic-bezier(.45,.05,.3,1)", fill: "forwards" });
+    // sparkle trail
+    if (!reduced) for (var i = 1; i <= 6; i++) (function (i) {
+      setTimeout(function () {
+        var d = document.createElement("i"); d.className = "trail";
+        var p = i / 7, x = cr.left - sr.left + cr.width / 2 + (startX + (tx - startX) * p), y = cr.top - sr.top + cr.height / 2 + ty * p - Math.sin(p * Math.PI) * cr.height * .9;
+        d.style.left = x + "px"; d.style.top = y + "px"; scene.appendChild(d);
+        animate(d, [{ opacity: .9, transform: "scale(1)" }, { opacity: 0, transform: "scale(.2)" }], { duration: 520, easing: "ease-out" }).onfinish = function () { d.remove(); };
+      }, i * 110);
+    })(i);
+    await sleep(reduced ? 20 : 960);
+    tile.classList.remove("hide"); tile.classList.add("land"); fly.remove();
+    pop($("lpill")); setTimeout(function () { tile.classList.remove("land"); }, 2600);
+    $("pfs").textContent = "Delivered  ·  " + it.d; fl.classList.add("done");
+  }
+
+  async function loop() {
+    await gate();
+    $("lpillText").textContent = "Waiting for your phone…"; await sleep(1100);
+    $("lpillText").textContent = "Pixel 8 connected"; $("lpill").classList.add("ok"); pop($("lpill"));
+    await sleep(500);
+    for (;;) {
+      var it = ITEMS[idx++ % ITEMS.length];
+      $("pflight").className = "pflight";
+      if (lgrid.children.length >= 3) { var old = lgrid.lastChild; old.classList.add("leaving"); setTimeout(function () { flipGrid(function () { old.remove(); }); }, 420); }
+      showCard(it);
+      var how = await waitForThrow(2300);
+      await doThrow(it, how === "user" ? userDx : 0);
+      await sleep(3600);
+    }
+  }
+
+  // drag the card up to throw it yourself
+  var dr = null;
+  pcard.addEventListener("pointerdown", function (e) {
+    if (!pcard.classList.contains("on")) return;
+    dr = { x: e.clientX, y: e.clientY, t: performance.now(), pts: [{ y: e.clientY, t: performance.now() }] }; dragging = true;
+    pcard.setPointerCapture(e.pointerId); pcard.classList.add("drag");
+    pcard.getAnimations && pcard.getAnimations().forEach(function (a) { a.cancel(); });
+  });
+  pcard.addEventListener("pointermove", function (e) {
+    if (!dr) return; var dx = e.clientX - dr.x, dy = e.clientY - dr.y, now = performance.now();
+    dr.pts.push({ y: e.clientY, t: now }); while (dr.pts.length > 2 && now - dr.pts[0].t > 120) dr.pts.shift();
+    pcard.style.transform = "translate(" + dx * .6 + "px," + (dy < 0 ? dy : dy * .22) + "px) rotate(" + dx / 14 + "deg)";
+  });
+  function release(e) {
+    if (!dr) return; var a = dr.pts[0], b = dr.pts[dr.pts.length - 1];
+    var dx = (e.clientX || dr.x) - dr.x, dy = (e.clientY || dr.y) - dr.y, vy = (b.y - a.y) / Math.max(1, b.t - a.t);
+    dr = null; dragging = false; pcard.classList.remove("drag");
+    var go = dy < -50 || (vy < -.5 && dy < -15);
+    pcard.style.transform = "";
+    if (go && throwResolve) { userDx = Math.max(-60, Math.min(60, dx)); var r = throwResolve; throwResolve = null; r("user"); }
+  }
+  pcard.addEventListener("pointerup", release); pcard.addEventListener("pointercancel", release);
+
+  if (reduced || !("IntersectionObserver" in window) || !scene.animate) {
+    // still picture: two files already delivered
+    ITEMS.slice(0, 3).reverse().forEach(function (it) { var t = tileEl(it); t.classList.remove("hide"); lgrid.insertBefore(t, lgrid.firstChild); });
+    $("lpillText").textContent = "Pixel 8 connected"; $("lpill").classList.add("ok"); showCard(ITEMS[3]); pcard.getAnimations && pcard.getAnimations().forEach(function (a) { a.cancel(); });
+  } else {
+    var inView = false;
+    new IntersectionObserver(function (es) { inView = es[0].isIntersecting; setRunning(inView && !document.hidden); }, { threshold: .25 }).observe(scene);
+    document.addEventListener("visibilitychange", function () { setRunning(inView && !document.hidden); });
+    loop();
+  }
+})();
 </script>
 </body>
 </html>
