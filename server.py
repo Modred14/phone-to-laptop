@@ -1,29 +1,37 @@
-# server.py
 #!/usr/bin/env python3
 """
-OfflineDrop: send files between your phone and your laptop over a local
-network (Wi-Fi, hotspot, or USB tethering). Works both ways:
+OfflineDrop: throw files between your phone and your laptop over your own
+Wi-Fi, hotspot or USB tethering. No internet, no accounts, no cloud.
 
-  Phone -> Laptop : open the laptop's address on the phone, pick files, Send.
-  Laptop -> Phone : open http://localhost:PORT on the laptop, pick files, Send,
-                    then download them from the same address on the phone.
+  Phone -> Laptop : pick files on the phone, swipe the card up (or flick the phone).
+  Laptop -> Phone : drop files on the laptop page, flick the card up with the mouse.
 
-No internet needed, no packages to install, just Python 3.
+Speed: files are cut into 8 MB chunks and sent over several connections at once,
+written straight to disk at the right offset, and served with sendfile().
 
 Usage:
-    python3 server.py                          # port 8000
-    python3 server.py 9000                     # custom port
+    python3 server.py                          # http on 8000, https on 8443
+    python3 server.py 9000                     # custom port (https = port + 443)
     python3 server.py 8000 /recv/dir /share/dir
 
 Phone -> Laptop files are saved to ~/Downloads (default).
 Laptop -> Phone files are shared from ~/OfflineDrop-Share (default).
-You can also just drop files into that share folder by hand.
+
+Why https? Phone browsers only give web pages the motion sensor (the "flick")
+on secure pages. OfflineDrop makes a self-signed certificate for your own
+laptop the first time it runs; the phone shows a one-time warning to accept.
+Without a certificate the app still works, you just swipe instead of flick.
 """
 import functools
 import json
+import mimetypes
 import os
+import queue
 import re
+import secrets
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -41,338 +49,571 @@ except Exception:
     pass
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
+HTTPS_PORT = PORT + 443 if PORT + 443 < 65536 else PORT - 1
 SAVE_DIR = os.path.abspath(
     os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/Downloads")
 )
 SHARE_DIR = os.path.abspath(
     os.path.expanduser(sys.argv[3] if len(sys.argv) > 3 else "~/OfflineDrop-Share")
 )
-CHUNK = 1024 * 1024  # 1 MB
+CERT_DIR = os.path.join(os.path.expanduser("~"), ".offlinedrop")
+BUF = 2 * 1024 * 1024          # network <-> disk block size
+HAS_PWRITE = hasattr(os, "pwrite")
+HTTPS_OK = False               # set in main() once a certificate exists
+LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+CONNECT = {"url": "", "qr": []}
 
-# Files received from the phone during this run (newest last), shown on the laptop page.
-RECEIVED = []
-RECEIVED_LOCK = threading.Lock()
-
-PAGE = """<!doctype html>
+PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07080c">
 <title>OfflineDrop</title>
 <style>
   :root {
-    /* Dark, richer glass for better contrast */
-    --bg: #070b16; --ink: #f6f8ff; --mut: #b9c2d8; --tile: rgba(255,255,255,.06);
-    --glass: rgba(13,19,36,.76); --glass-hi: rgba(22,30,54,.84);
-    --edge: rgba(255,255,255,.15); --line: rgba(255,255,255,.2);
-    --shadow: 0 18px 50px rgba(0,0,0,.55);
-    --btn: #f2f5ff; --btn-ink: #0a0f1f; --danger: #ff9a92; --danger-bg: rgba(255,93,93,.2);
-    --blue: #2f5bff; --blue-btn: #2a4fe8; --mint: #35d0a8; --sun: #ff9f43; --lilac: #b39bff;
+    --bg:#07080c; --ink:#f4f5f8; --mut:#9aa1b2; --line:rgba(255,255,255,.12);
+    --card:#12141b; --card2:#171a23; --acc:#7c9cff; --ok:#3ddc97; --bad:#ff6b6b;
     color-scheme: dark;
   }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; width: 100%; max-width: 100%; overflow-x: hidden; }
-  body { margin: 0; width: 100%; max-width: 100%; min-height: 100vh; min-height: 100dvh; background: var(--bg); color: var(--ink);
-         /* keep content clear of notches, rounded corners and the home bar */
-         padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(40px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-         font: 400 16px/1.5 -apple-system, "Segoe UI", system-ui, Roboto, sans-serif; overflow-x: hidden; overflow-wrap: anywhere; }
-  /* minmax(0,1fr) is the key line: a plain implicit column grows to fit the widest
-     unbreakable child (a long filename), which pushed the cards past the screen. */
-  main { width: 100%; max-width: 540px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  main > * { min-width: 0; max-width: 100%; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html { -webkit-text-size-adjust:100%; }
+  body { margin:0; min-height:100vh; min-height:100dvh; background:
+           radial-gradient(900px 500px at 50% -10%, rgba(124,156,255,.14), transparent 60%), var(--bg);
+         color:var(--ink); font:400 16px/1.45 -apple-system,"Segoe UI",system-ui,Roboto,sans-serif;
+         padding:max(14px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(32px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+         overflow-x:hidden; overscroll-behavior-y:contain; }
+  main { max-width:560px; margin:0 auto; display:grid; gap:18px; grid-template-columns:minmax(0,1fr); }
+  main.laptop { max-width:1060px; grid-template-columns:minmax(0,1.05fr) minmax(0,1fr); align-items:start; gap:22px; }
+  main.laptop > header, main.laptop > .banner { grid-column:1 / -1; }
+  .col { display:grid; gap:18px; min-width:0; align-content:start; }
 
-  /* Solid shapes behind the glass, so the blur has something to bend */
-  .shapes { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; contain: paint; }
-  .shapes i { position: absolute; display: block; opacity: .9; filter: saturate(.92) brightness(.76); }
-  .shapes i.s2 { filter: saturate(.9) brightness(.55); }
-  .s1 { width: 340px; height: 340px; border-radius: 50%; background: var(--blue); right: -110px; top: 40px; }
-  .s2 { width: 160px; height: 160px; border-radius: 50%; background: var(--sun); left: -40px; top: 52%; }
-  .s3 { width: 230px; height: 230px; border-radius: 52px; background: var(--mint); right: -40px; bottom: -70px; transform: rotate(18deg); }
-  .s4 { width: 96px; height: 96px; border-radius: 50%; background: var(--lilac); left: 34%; top: 6px; }
+  header.top { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 2px; }
+  .brand { font-weight:700; letter-spacing:-.01em; display:flex; align-items:center; gap:10px; }
+  .brand i { width:28px; height:28px; border-radius:9px; background:linear-gradient(135deg,#5b7cff,#8b5cff); display:grid; place-items:center; }
+  .pill { display:inline-flex; align-items:center; gap:8px; font-size:13px; color:var(--mut); padding:6px 12px; border:1px solid var(--line); border-radius:999px; background:rgba(255,255,255,.03); max-width:60%; }
+  .pill span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pill i { width:8px; height:8px; border-radius:50%; background:#6b7285; flex:none; }
+  .pill.ok { color:var(--ink); } .pill.ok i { background:var(--ok); box-shadow:0 0 10px var(--ok); }
+  .pill.bad i { background:var(--bad); }
 
-  .glass {
-    background: var(--glass);
-    -webkit-backdrop-filter: blur(16px) saturate(140%);
-    backdrop-filter: blur(16px) saturate(140%);
-    border: 1px solid var(--edge);
-    box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.12);
-  }
+  .banner { border:1px solid rgba(255,200,87,.35); background:rgba(255,200,87,.08); color:#ffd88a; padding:12px 14px; border-radius:14px; font-size:14px; }
+  .banner a { color:#fff; font-weight:600; }
 
-  .hero { display: flex; align-items: center; gap: 14px; padding: 18px 20px; border-radius: 26px; }
-  .hero > div { min-width: 0; flex: 1 1 auto; }
-  .mark { flex: none; width: 46px; height: 46px; border-radius: 14px; background: var(--blue); display: grid; place-items: center; }
-  h1 { font-size: 22px; font-weight: 750; letter-spacing: -.02em; line-height: 1.15; margin: 0 0 3px; color: #fff; }
-  p.sub { color: var(--mut); margin: 0; font-size: 14.5px; line-height: 1.4; }
+  .stage { text-align:center; padding:14px 6px 6px; border-radius:28px; transition:background .2s, box-shadow .2s; }
+  .stage.over { background:rgba(124,156,255,.1); box-shadow:inset 0 0 0 2px var(--acc); }
+  h1 { margin:6px 0 8px; font:italic 600 clamp(32px,9vw,44px)/1.05 ui-serif,Georgia,"Times New Roman",serif; letter-spacing:-.01em; }
+  .lead { margin:0 auto 20px; max-width:34ch; color:var(--mut); font-size:15px; }
 
-  .card { padding: 20px; border-radius: 28px; }
-  h2 { font-size: 17px; font-weight: 700; letter-spacing: -.01em; margin: 0 0 14px; }
+  .deck { position:relative; width:min(78vw,300px); aspect-ratio:4/3; margin:10px auto 6px; }
+  main.laptop .deck { width:300px; }
+  .deck::before,.deck::after { content:""; position:absolute; inset:0; border-radius:22px; background:var(--card2); border:1px solid var(--line); opacity:0; transition:.25s; }
+  .deck.s2::before { opacity:.8; transform:translateY(10px) scale(.94); }
+  .deck.s3::after { opacity:.5; transform:translateY(20px) scale(.88); }
+  .deck.s3::before { opacity:.8; transform:translateY(10px) scale(.94); }
+  .deck.s2::before,.deck.s3::before,.deck.s3::after { z-index:0; }
+  .card { position:absolute; inset:0; z-index:1; border-radius:22px; overflow:hidden; background:var(--card); border:1px solid rgba(255,255,255,.18);
+          box-shadow:0 24px 60px rgba(0,0,0,.55), 0 0 0 1px rgba(124,156,255,.15), 0 0 50px rgba(124,156,255,.18);
+          touch-action:none; cursor:grab; user-select:none; -webkit-user-select:none; transition:transform .38s cubic-bezier(.2,.9,.25,1.15); outline:none; will-change:transform; }
+  .card:active { cursor:grabbing; }
+  .card:focus-visible { box-shadow:0 0 0 3px var(--acc), 0 24px 60px rgba(0,0,0,.55); }
+  .card.thrown { transition:transform .55s cubic-bezier(.3,.05,.2,1), opacity .55s ease-in; opacity:0; pointer-events:none; }
+  .card .pv { width:100%; height:100%; }
+  .badge { position:absolute; z-index:3; top:-8px; right:-8px; min-width:30px; height:30px; padding:0 9px; border-radius:15px; background:var(--acc); color:#0a0f1f; font-weight:700; font-size:14px; display:grid; place-items:center; box-shadow:0 6px 16px rgba(0,0,0,.4); }
+  .cap { margin-top:22px; font-size:14px; color:var(--mut); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 10px; }
 
-  label.pick { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 26px 16px;
-               border: 1.5px dashed rgba(255,255,255,.32); border-radius: 20px; background: var(--tile); font-size: 16px; font-weight: 600; cursor: pointer; }
-  label.pick::before { content: "+"; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
-                       background: var(--btn); color: var(--btn-ink); font-size: 24px; font-weight: 400; line-height: 1; }
-  label.pick:hover, label.pick:focus-within { border-color: #8aa2ff; background: rgba(255,255,255,.09); }
-  input[type=file] { display: none; }
+  .pv { position:relative; background:linear-gradient(135deg,#1b1f2b,#12141b); display:grid; place-items:center; overflow:hidden; }
+  .pv img,.pv video { width:100%; height:100%; object-fit:cover; display:block; }
+  .pv .ext { font-weight:800; letter-spacing:.04em; font-size:22px; color:#cbd3ea; padding:10px 14px; border:2px solid rgba(255,255,255,.25); border-radius:12px; }
 
-  button { width: 100%; margin-top: 14px; padding: 15px; font-family: inherit; font-size: 16px; font-weight: 600;
-           border: 0; border-radius: 999px; background: var(--btn); color: var(--btn-ink); cursor: pointer; }
-  button:disabled { background: rgba(255,255,255,.1); color: #98a3bd; cursor: default; }
-  button:focus-visible, a:focus-visible { outline: 3px solid #8aa2ff; outline-offset: 3px; }
+  .hint { display:flex; flex-direction:column; align-items:center; gap:4px; margin-top:12px; color:var(--ink); font-size:14px; }
+  .hint svg { animation:bob 1.3s ease-in-out infinite; color:var(--acc); }
+  @keyframes bob { 0%,100%{transform:translateY(3px);opacity:.55} 50%{transform:translateY(-4px);opacity:1} }
 
-  .file { margin-top: 12px; background: var(--glass-hi); border: 1px solid var(--edge); border-radius: 16px; padding: 12px 14px; font-size: 14.5px; }
-  .file { min-width: 0; max-width: 100%; }
-  .file .row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; min-width: 0; }
-  .file .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-  .file .row span:last-child { color: var(--mut); flex: none; white-space: nowrap; }
-  .bar { height: 7px; background: var(--line); border-radius: 99px; margin-top: 9px; overflow: hidden; }
-  .bar > div { height: 100%; width: 0; background: var(--blue); border-radius: 99px; transition: width .1s; }
-  .done .bar > div { background: var(--mint); }
-  .err .bar > div { background: #ff5d5d; }
-  .meta { color: var(--mut); font-size: 13px; margin-top: 5px; }
-  .empty { color: var(--mut); font-size: 14.5px; padding: 6px 2px; }
+  .btn { display:inline-block; border:0; border-radius:999px; padding:13px 26px; font:600 16px/1 inherit; font-family:inherit; cursor:pointer; background:var(--ink); color:#0a0f1f; text-decoration:none; }
+  .btn.ghost { background:rgba(255,255,255,.08); color:var(--ink); border:1px solid var(--line); padding:10px 18px; font-size:14px; }
+  .btn.sm { padding:9px 16px; font-size:14px; }
+  .btn.red { background:rgba(255,107,107,.15); color:#ff9a92; }
+  .btn:disabled { opacity:.55; cursor:default; }
+  .btn:focus-visible { outline:3px solid var(--acc); outline-offset:3px; }
+  .actions { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:14px; }
 
-  .btn { display: block; width: 100%; margin-top: 10px; padding: 11px; font-size: 15px; text-align: center; text-decoration: none;
-         border-radius: 999px; background: var(--btn); color: var(--btn-ink); font-weight: 600; }
-  .btn.red { background: var(--danger-bg); color: var(--danger); }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.09em; color:var(--mut); font-weight:600; margin:0 0 10px 2px; }
+  .panel { border:1px solid var(--line); background:rgba(255,255,255,.025); border-radius:22px; padding:16px; }
+  .empty { color:var(--mut); font-size:14.5px; padding:4px 2px; }
 
-  .file.fresh { border-color: var(--mint); box-shadow: 0 0 0 1px rgba(53,208,168,.35); }
-  .got-tag { display: inline-flex; align-items: center; gap: 6px; color: var(--mint); font-weight: 600; }
-  .got-tag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--mint); }
-  .foot { text-align: center; color: var(--mut); font-size: 13.5px; margin: 4px 0 0; }
-  .card, label.pick { max-width: 100%; }
+  .flights { display:grid; gap:10px; }
+  .flight { display:flex; gap:12px; align-items:center; border:1px solid var(--line); background:var(--card); border-radius:16px; padding:10px; animation:rise .35s ease both; }
+  .flight .ft { width:48px; height:48px; border-radius:10px; flex:none; }
+  .flight .fm { flex:1; min-width:0; }
+  .fn { font-weight:600; font-size:14.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fs { font-size:12.5px; color:var(--mut); margin-top:2px; }
+  .bar { height:5px; border-radius:9px; background:rgba(255,255,255,.12); margin-top:8px; overflow:hidden; }
+  .bar i { display:block; height:100%; width:0; background:linear-gradient(90deg,#5b7cff,#8b5cff); border-radius:9px; transition:width .2s linear; }
+  .flight.done .bar i { background:var(--ok); } .flight.done .fs { color:var(--ok); }
+  .flight.err .bar i { background:var(--bad); } .flight.err .fs { color:var(--bad); }
+  @keyframes rise { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 
-  @media (max-width: 380px) {
-    body { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
-    .hero { padding: 14px; gap: 12px; border-radius: 22px; }
-    .card { padding: 16px; border-radius: 24px; }
-    h1 { font-size: 20px; }
-    label.pick { padding: 20px 12px; }
-  }
-  @media (min-width: 900px) { body { padding-top: max(40px, env(safe-area-inset-top)); } }
+  .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  main.laptop .grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .tile { border:1px solid var(--line); background:var(--card); border-radius:18px; overflow:hidden; display:flex; flex-direction:column; min-width:0; transition:box-shadow .8s, border-color .8s; }
+  .tile .pv { aspect-ratio:4/3; cursor:pointer; }
+  .tile .tm { padding:10px 12px 12px; display:grid; gap:2px; min-width:0; }
+  .tile .tn { font-weight:600; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tile .ts { font-size:12px; color:var(--mut); }
+  .tile .btn { margin-top:8px; width:100%; text-align:center; }
+  .tile.land { animation:land .75s cubic-bezier(.2,.9,.25,1.1) both; border-color:var(--ok); box-shadow:0 0 0 1px var(--ok), 0 0 44px rgba(61,220,151,.35); }
+  @keyframes land { 0%{opacity:0;transform:translateY(-80px) scale(.55) rotate(-5deg);filter:blur(10px)} 60%{opacity:1;transform:translateY(6px) scale(1.04) rotate(.8deg);filter:blur(0)} 100%{transform:none} }
+  .row { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:10px 12px; border:1px solid var(--line); border-radius:14px; background:var(--card); margin-bottom:8px; }
+  .row .tn { font-weight:600; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .row .ts { color:var(--mut); font-size:12px; }
+  .row > div { min-width:0; }
+
+  .connect { display:flex; gap:16px; align-items:center; }
+  .connect canvas { width:132px; height:132px; border-radius:12px; background:#fff; flex:none; image-rendering:pixelated; }
+  .connect p { margin:0 0 6px; color:var(--mut); font-size:14px; }
+  .connect code { color:var(--ink); font-size:14px; word-break:break-all; }
+  .foot { text-align:center; color:var(--mut); font-size:12.5px; margin:4px 0 0; }
+  [hidden] { display:none !important; }
+  @media (max-width:860px) { main.laptop { grid-template-columns:minmax(0,1fr); } }
 </style>
 </head>
 <body>
-<div class="shapes" aria-hidden="true"><i class="s1"></i><i class="s2"></i><i class="s3"></i><i class="s4"></i></div>
-<main>
-  <header class="glass hero">
-    <span class="mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-4-4M19 16H5l4 4"/></svg></span>
-    <div>
-      <h1 id="title"></h1>
-      <p class="sub" id="sub"></p>
-    </div>
+<main id="app">
+  <header class="top">
+    <div class="brand"><i aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-4-4M19 16H5l4 4"/></svg></i>OfflineDrop</div>
+    <div class="pill" id="pill"><i></i><span id="pillText">Connecting…</span></div>
   </header>
 
-  <section class="glass card">
-    <h2 id="sendHead"></h2>
-    <label class="pick" id="pick">
-      Tap to choose files
-      <input type="file" id="files" multiple>
-    </label>
-    <button id="send" disabled>Send</button>
-    <div id="list"></div>
-  </section>
+  <div class="banner" id="banner" hidden></div>
 
-  <section class="glass card">
-    <h2 id="recvHead"></h2>
-    <div id="shared"></div>
-  </section>
+  <div class="col" id="colMain">
+    <section class="stage" id="stage">
+      <h1 id="headline">Throw a file.</h1>
+      <p class="lead" id="lead"></p>
 
-  <section class="glass card" id="gotBox" hidden>
-    <h2>Received from phone</h2>
-    <div id="got"></div>
-  </section>
+      <div class="deck" id="deck" hidden>
+        <span class="badge" id="badge" hidden></span>
+        <div class="card" id="card" tabindex="0" role="button" aria-label="File ready to send. Swipe up to send."></div>
+      </div>
+      <div class="cap" id="cap" hidden></div>
+      <div class="hint" id="hint" hidden>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14l6-6 6 6"/></svg>
+        <span id="hintText"></span>
+      </div>
 
-  <p class="foot">Files stay on your local network. Nothing goes through the internet.</p>
+      <div class="actions">
+        <button class="btn" id="choose">Choose files</button>
+        <button class="btn ghost" id="motionBtn" hidden>Enable flick</button>
+        <button class="btn ghost" id="throwBtn" hidden>Send now</button>
+      </div>
+      <input type="file" id="files" multiple hidden>
+    </section>
+
+    <section id="flightsBox" hidden><h2>Sending</h2><div class="flights" id="flights"></div></section>
+  </div>
+
+  <div class="col" id="colSide">
+    <section class="panel connect" id="connect" hidden>
+      <canvas id="qr" width="1" height="1"></canvas>
+      <div><p>Scan this with your phone camera, or open:</p><code id="connUrl"></code><p style="margin-top:8px;font-size:12.5px">First visit shows a security warning (it is your own laptop). Tap Advanced, then Proceed.</p></div>
+    </section>
+
+    <section id="inbox">
+      <h2 id="inboxHead"></h2>
+      <div class="grid" id="inboxGrid"></div>
+      <div class="empty" id="inboxEmpty"></div>
+    </section>
+
+    <section id="shelfBox" hidden>
+      <h2>On the phone's shelf</h2>
+      <div id="shelf"></div>
+      <div class="empty" id="shelfEmpty">Nothing thrown to the phone yet.</div>
+    </section>
+    <p class="foot">Files stay on your Wi-Fi. Nothing goes through the internet.</p>
+  </div>
 </main>
 
 <script>
 const MODE = '__MODE__';
+const SECURE_URL = '__SECURE__';
 const isLaptop = MODE === 'laptop';
+const STREAMS = 5;                       // browsers allow 6 connections per host; 1 is the live-update channel
+const CHUNK = 8 * 1024 * 1024;
+const BIG = 256 * 1024 * 1024;           // above this, phone saves use the browser's own streaming download
+const $ = id => document.getElementById(id);
 
-const T = isLaptop ? {
-  title: 'OfflineDrop (laptop)',
-  sub: 'Send files to your phone. Open the same address on your phone to download them.',
-  sendHead: 'Send to phone',
-  recvHead: 'Files you are sharing',
-  pick: 'Click to choose files',
-  empty: 'Nothing shared yet.'
-} : {
-  title: 'OfflineDrop',
-  sub: 'Send files to the laptop, or download files the laptop is sharing.',
-  sendHead: 'Send to laptop',
-  recvHead: 'Files from laptop',
-  pick: 'Tap to choose files',
-  empty: 'The laptop is not sharing any files yet.'
+const fmtSize = n => n >= 1e9 ? (n/1e9).toFixed(2)+' GB' : n >= 1e6 ? (n/1e6).toFixed(1)+' MB' : Math.max(n ? 1 : 0, Math.round(n/1e3))+' KB';
+const fmtRate = bps => bps >= 1e9 ? (bps/1e9).toFixed(2)+' Gbps' : (bps/1e6).toFixed(bps >= 1e8 ? 0 : 1)+' Mbps';
+const ago = s => s < 10 ? 'just now' : s < 60 ? Math.round(s)+' s ago' : s < 3600 ? Math.round(s/60)+' min ago' : Math.round(s/3600)+' h ago';
+const kindOf = name => {
+  const e = (name.split('.').pop() || '').toLowerCase();
+  if (/^(jpe?g|png|gif|webp|avif|bmp|svg|heic|heif)$/.test(e)) return 'img';
+  if (/^(mp4|webm|mov|m4v|mkv)$/.test(e)) return 'vid';
+  return 'file';
 };
 
-const input = document.getElementById('files');
-const send = document.getElementById('send');
-const list = document.getElementById('list');
-const pick = document.getElementById('pick');
-const shared = document.getElementById('shared');
-const got = document.getElementById('got');
-let queue = [];
-let lastJson = null;
-
-document.getElementById('title').textContent = T.title;
-document.getElementById('sub').textContent = T.sub;
-document.getElementById('sendHead').textContent = T.sendHead;
-document.getElementById('recvHead').textContent = T.recvHead;
-pick.firstChild.textContent = T.pick;
-
-const fmt = n => n > 1e9 ? (n/1e9).toFixed(2)+' GB' : n > 1e6 ? (n/1e6).toFixed(1)+' MB' : (n/1e3).toFixed(0)+' KB';
-
-input.onchange = () => {
-  queue = [...input.files];
-  list.innerHTML = '';
-  queue.forEach((f, i) => {
-    const d = document.createElement('div');
-    d.className = 'file'; d.id = 'f' + i;
-    d.innerHTML = '<div class="row"><span class="name"></span><span>' + fmt(f.size) + '</span></div>' +
-                  '<div class="bar"><div></div></div><div class="meta">Ready</div>';
-    d.querySelector('.name').textContent = f.name;
-    list.appendChild(d);
-  });
-  send.disabled = queue.length === 0;
-  pick.firstChild.textContent = queue.length ? queue.length + ' file(s) selected. Tap to change' : T.pick;
-};
-
-function upload(file, i) {
-  return new Promise(resolve => {
-    const el = document.getElementById('f' + i);
-    const bar = el.querySelector('.bar > div');
-    const meta = el.querySelector('.meta');
-    const t0 = Date.now();
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', (isLaptop ? '/share' : '/upload') + '?name=' + encodeURIComponent(file.name));
-    xhr.upload.onprogress = e => {
-      if (!e.lengthComputable) return;
-      bar.style.width = (e.loaded / e.total * 100) + '%';
-      const speed = e.loaded / ((Date.now() - t0) / 1000 || 1);
-      meta.textContent = Math.round(e.loaded / e.total * 100) + '%  ·  ' + fmt(speed) + '/s';
-    };
-    xhr.onload = () => {
-      if (xhr.status === 200) { el.classList.add('done'); bar.style.width = '100%'; meta.textContent = 'Sent ✓'; }
-      else { el.classList.add('err'); meta.textContent = 'Failed (' + xhr.status + ')'; }
-      resolve();
-    };
-    xhr.onerror = () => { el.classList.add('err'); meta.textContent = 'Connection lost'; resolve(); };
-    xhr.send(file);
-  });
+function previewEl(kind, src, name) {
+  const box = document.createElement('div'); box.className = 'pv';
+  const icon = () => { box.innerHTML = ''; const s = document.createElement('span'); s.className = 'ext';
+    s.textContent = ((name.includes('.') ? name.split('.').pop() : 'file')).slice(0, 5).toUpperCase(); box.appendChild(s); };
+  if (kind === 'img' && src) { const i = new Image(); i.alt = ''; i.decoding = 'async'; i.draggable = false; i.onerror = icon; i.src = src; box.appendChild(i); }
+  else if (kind === 'vid' && src) { const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.onerror = icon; v.src = src + '#t=0.1'; box.appendChild(v); }
+  else icon();
+  return box;
 }
 
-send.onclick = async () => {
-  send.disabled = true;
-  for (let i = 0; i < queue.length; i++) await upload(queue[i], i);
-  send.textContent = 'Send more';
-  input.value = ''; queue = [];
-  pick.firstChild.textContent = T.pick;
-  refresh();
-};
+/* ---------------------------------------------------------------- layout & copy */
+$('app').classList.toggle('laptop', isLaptop);
+$('inboxHead').textContent = isLaptop ? 'Received from phone' : 'From the laptop';
+$('inboxEmpty').textContent = isLaptop ? 'Nothing yet. Throw a file from your phone.' : 'Nothing from the laptop yet.';
+$('lead').textContent = isLaptop
+  ? 'Drop files here, then flick the card up. They go straight to your phone over Wi-Fi.'
+  : 'Pick one or more. They go straight to the laptop over your Wi-Fi and never touch the internet.';
+$('choose').textContent = isLaptop ? 'Choose files' : 'Choose files';
+$('shelfBox').hidden = !isLaptop;
 
-async function refresh() {
+function setPill(state, text) { $('pill').className = 'pill ' + state; $('pillText').textContent = text; }
+setPill('', 'Connecting…');
+
+if (!isLaptop && !isSecureContext && SECURE_URL) {
+  const b = $('banner'); b.hidden = false;
+  b.innerHTML = 'Want to flick your phone to send? Open the <a></a> once and accept the certificate warning (Advanced, then Proceed). It is your own laptop.';
+  const a = b.querySelector('a'); a.href = SECURE_URL; a.textContent = 'secure link';
+}
+
+/* ---------------------------------------------------------------- staging + gestures */
+let staged = [], stagedURLs = [], throwing = false, thrownOnce = false, motionOn = false, sawMotion = false;
+const card = $('card'), deck = $('deck');
+
+function renderStage() {
+  const has = staged.length > 0;
+  deck.hidden = !has; $('cap').hidden = !has; $('hint').hidden = !has; $('throwBtn').hidden = !has;
+  $('lead').hidden = has;
+  $('headline').textContent = has ? 'Ready.' : (thrownOnce ? 'Throw another one.' : 'Throw a file.');
+  $('choose').textContent = has ? 'Change' : 'Choose files';
+  $('choose').className = has ? 'btn ghost' : 'btn';
+  deck.className = 'deck' + (staged.length > 2 ? ' s3' : staged.length > 1 ? ' s2' : '');
+  $('badge').hidden = staged.length < 2; $('badge').textContent = staged.length;
+  card.className = 'card'; card.style.transform = ''; card.innerHTML = '';
+  stagedURLs.forEach(u => URL.revokeObjectURL(u)); stagedURLs = [];
+  if (has) {
+    const f = staged[0], k = kindOf(f.name);
+    const src = (k === 'img' || k === 'vid') ? URL.createObjectURL(f) : null;
+    if (src) stagedURLs.push(src);
+    card.appendChild(previewEl(k, src, f.name));
+    const total = staged.reduce((s, x) => s + x.size, 0);
+    $('cap').textContent = staged.length === 1 ? f.name + '  ·  ' + fmtSize(f.size) : staged.length + ' files  ·  ' + fmtSize(total);
+    updateHint();
+  }
+}
+function updateHint() {
+  $('hintText').textContent = isLaptop ? 'Flick the card up with your mouse' : (motionOn && sawMotion ? 'Swipe up, or flick your phone' : 'Swipe up to send');
+}
+function stage(files) { if (!files.length || throwing) return; staged = files; renderStage(); }
+
+$('choose').onclick = () => $('files').click();
+$('files').onchange = e => { stage([...e.target.files]); e.target.value = ''; };
+$('throwBtn').onclick = () => throwIt(0);
+
+card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === ' ') { e.preventDefault(); throwIt(0); } });
+
+let drag = null;
+card.addEventListener('pointerdown', e => {
+  if (throwing) return;
+  drag = { x: e.clientX, y: e.clientY, pts: [{ x: e.clientX, y: e.clientY, t: performance.now() }] };
+  card.setPointerCapture(e.pointerId); card.style.transition = 'none';
+});
+card.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y, now = performance.now();
+  drag.pts.push({ x: e.clientX, y: e.clientY, t: now });
+  while (drag.pts.length > 2 && now - drag.pts[0].t > 120) drag.pts.shift();
+  card.style.transform = 'translate(' + dx * .6 + 'px,' + (dy < 0 ? dy : dy * .25) + 'px) rotate(' + dx / 28 + 'deg) scale(' + Math.max(.8, 1 + Math.min(0, dy) / 900) + ')';
+});
+function endDrag(e) {
+  if (!drag) return;
+  const p = drag.pts, a = p[0], b = p[p.length - 1];
+  const dx = b.x - drag.x, dy = b.y - drag.y, dt = Math.max(1, b.t - a.t);
+  const vy = (b.y - a.y) / dt;                     // px per ms, negative = upward
+  drag = null; card.style.transition = '';
+  if (dy < -110 || (vy < -0.55 && dy < -30)) throwIt(dx); else card.style.transform = '';
+}
+card.addEventListener('pointerup', endDrag);
+card.addEventListener('pointercancel', () => { drag = null; card.style.transition = ''; card.style.transform = ''; });
+
+function throwIt(dx) {
+  if (!staged.length || throwing) return;
+  throwing = true;
+  const files = staged; staged = [];
+  if (navigator.vibrate) navigator.vibrate(18);
+  card.classList.add('thrown');
+  card.style.transform = 'translate(' + (dx * 2.2) + 'px,-120vh) scale(.45) rotate(' + (dx / 16) + 'deg)';
+  const thumb = stagedURLs[0] ? stagedURLs.splice(0, 1)[0] : null;
+  sendFiles(files, thumb);
+  setTimeout(() => { thrownOnce = true; throwing = false; renderStage(); }, 520);
+}
+
+/* flick the phone (needs a secure page; iOS also needs a tap to allow motion) */
+let lastFlick = 0;
+function onMotion(e) {
+  let m = 0;
+  const a = e.acceleration, g = e.accelerationIncludingGravity;
+  if (a && a.x != null) m = Math.hypot(a.x, a.y, a.z);
+  else if (g && g.x != null) m = Math.abs(Math.hypot(g.x, g.y, g.z) - 9.81);
+  else return;
+  if (!sawMotion) { sawMotion = true; updateHint(); }
+  const now = performance.now();
+  if (m > 20 && staged.length && !throwing && now - lastFlick > 1200 && !document.hidden) { lastFlick = now; throwIt(0); }
+}
+async function enableMotion() {
   try {
-    const r = await fetch('/files', { cache: 'no-store' });
-    const text = await r.text();
-    if (text === lastJson) return;
-    lastJson = text;
-    const files = JSON.parse(text);
-    shared.innerHTML = '';
-    if (!files.length) {
-      const e = document.createElement('div');
-      e.className = 'empty';
-      e.textContent = T.empty;
-      shared.appendChild(e);
-      return;
+    if (typeof DeviceMotionEvent === 'undefined') return false;
+    if (typeof DeviceMotionEvent.requestPermission === 'function') {
+      if ((await DeviceMotionEvent.requestPermission()) !== 'granted') return false;
     }
-    files.forEach(f => {
-      const d = document.createElement('div');
-      d.className = 'file';
-      const row = document.createElement('div');
-      row.className = 'row';
-      const n = document.createElement('span');
-      n.className = 'name';
-      n.textContent = f.name;
-      const s = document.createElement('span');
-      s.textContent = fmt(f.size);
-      row.appendChild(n); row.appendChild(s);
-      d.appendChild(row);
-      if (isLaptop) {
-        const b = document.createElement('button');
-        b.className = 'btn red';
-        b.textContent = 'Stop sharing';
-        b.onclick = async () => {
-          await fetch('/delete?name=' + encodeURIComponent(f.name), { method: 'POST' });
-          lastJson = null;
-          refresh();
-        };
-        d.appendChild(b);
-      } else {
-        const a = document.createElement('a');
-        a.className = 'btn';
-        a.textContent = 'Download';
-        a.href = '/download?name=' + encodeURIComponent(f.name);
-        a.setAttribute('download', f.name);
-        d.appendChild(a);
-      }
-      shared.appendChild(d);
-    });
-  } catch (e) { /* server not reachable right now; try again next time */ }
+    window.addEventListener('devicemotion', onMotion); motionOn = true; $('motionBtn').hidden = true; updateHint(); return true;
+  } catch (e) { return false; }
+}
+if (!isLaptop && isSecureContext && typeof DeviceMotionEvent !== 'undefined') {
+  $('motionBtn').onclick = enableMotion;
+  // Android allows this silently; iOS refuses without a tap, so the button appears there.
+  enableMotion().then(ok => { if (!ok) $('motionBtn').hidden = false; });
 }
 
-const ago = s => s < 10 ? 'just now' : s < 60 ? Math.round(s) + ' s ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
-
-async function refreshGot() {
-  try {
-    const r = await fetch('/received', { cache: 'no-store' });
-    if (!r.ok) return;
-    const data = await r.json();
-    got.innerHTML = '';
-    if (!data.files.length) {
-      const e = document.createElement('div');
-      e.className = 'empty';
-      e.textContent = 'Nothing received yet. Files you send from your phone will show up here.';
-      got.appendChild(e);
-      return;
-    }
-    data.files.forEach(f => {
-      const age = Math.max(0, data.now - f.time);
-      const d = document.createElement('div');
-      d.className = 'file' + (age < 8 ? ' fresh' : '');
-      const row = document.createElement('div');
-      row.className = 'row';
-      const n = document.createElement('span');
-      n.className = 'name';
-      n.textContent = f.name;
-      const sz = document.createElement('span');
-      sz.textContent = fmt(f.size);
-      row.appendChild(n); row.appendChild(sz);
-      const m = document.createElement('div');
-      m.className = 'meta';
-      const tag = document.createElement('span');
-      tag.className = 'got-tag';
-      tag.textContent = 'Received';
-      m.appendChild(tag);
-      m.appendChild(document.createTextNode('  ·  ' + ago(age) + '  ·  saved to ' + data.dir));
-      d.appendChild(row); d.appendChild(m);
-      got.appendChild(d);
-    });
-  } catch (e) { /* try again next time */ }
-}
-
-refresh();
-setInterval(refresh, 3000);
+/* laptop: drag files in */
 if (isLaptop) {
-  document.getElementById('gotBox').hidden = false;
-  refreshGot();
-  setInterval(refreshGot, 2000);
+  const st = $('stage');
+  ['dragenter', 'dragover'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); st.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); if (t === 'drop' || e.target === document.documentElement) st.classList.remove('over'); }));
+  window.addEventListener('drop', e => { const fl = [...(e.dataTransfer ? e.dataTransfer.files : [])]; stage(fl); });
 }
+
+/* ---------------------------------------------------------------- transfer engine (parallel chunks) */
+function addFlight(files, total, thumb) {
+  const row = document.createElement('div'); row.className = 'flight';
+  const k = kindOf(files[0].name);
+  const t = previewEl(k, thumb, files[0].name); t.classList.add('ft'); row.appendChild(t);
+  const fm = document.createElement('div'); fm.className = 'fm';
+  fm.innerHTML = '<div class="fn"></div><div class="fs">Starting…</div><div class="bar"><i></i></div>';
+  fm.querySelector('.fn').textContent = files.length === 1 ? files[0].name : files.length + ' files';
+  row.appendChild(fm);
+  $('flights').prepend(row); $('flightsBox').hidden = false;
+  const bar = fm.querySelector('.bar i'), fs = fm.querySelector('.fs');
+  const cleanup = () => setTimeout(() => { row.remove(); if (thumb) URL.revokeObjectURL(thumb); if (!$('flights').children.length) $('flightsBox').hidden = true; }, 15000);
+  return {
+    progress(p, txt) { bar.style.width = (p * 100).toFixed(1) + '%'; fs.textContent = Math.round(p * 100) + '%  ·  ' + txt; },
+    done(txt) { row.classList.add('done'); bar.style.width = '100%'; fs.textContent = txt; cleanup(); },
+    fail(txt) { row.classList.add('err'); fs.textContent = txt; cleanup(); }
+  };
+}
+
+function xhrSend(url, body, onProg) {
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest(); x.open('POST', url);
+    x.upload.onprogress = e => onProg(e.loaded);
+    x.onload = () => x.status === 200 ? res(x.responseText) : rej(new Error('HTTP ' + x.status));
+    x.onerror = () => rej(new Error('Connection lost'));
+    x.send(body);
+  });
+}
+
+async function sendFiles(files, thumb) {
+  const total = files.reduce((s, f) => s + f.size, 0);
+  const fl = addFlight(files, total, thumb);
+  const dest = isLaptop ? 'share' : 'save';
+  const chunk = total > 1.5e9 ? 2 * CHUNK : CHUNK;
+  const states = files.map(f => ({ f, id: null, init: null }));
+  const tasks = [];
+  states.forEach(s => {
+    if (s.f.size <= chunk) tasks.push({ s, off: 0, len: s.f.size, single: true, last: 0 });
+    else for (let off = 0; off < s.f.size; off += chunk) tasks.push({ s, off, len: Math.min(chunk, s.f.size - off), last: 0 });
+  });
+  let sent = 0, next = 0, err = null;
+  const t0 = performance.now();
+  let lt = t0, ls = 0, ema = 0;
+  const tick = setInterval(() => {
+    const n = performance.now(), inst = (sent - ls) * 8 / ((n - lt) / 1000); lt = n; ls = sent;
+    ema = ema ? ema * .6 + inst * .4 : inst;
+    fl.progress(total ? Math.min(1, sent / total) : 1, fmtRate(ema));
+  }, 250);
+  let wake = null; try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+
+  async function run(t) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const body = t.s.f.slice(t.off, t.off + t.len);
+        const prog = loaded => { sent += loaded - t.last; t.last = loaded; };
+        if (t.single) {
+          await xhrSend('/put?dest=' + dest + '&name=' + encodeURIComponent(t.s.f.name), body, prog);
+        } else {
+          if (!t.s.init) t.s.init = fetch('/init?dest=' + dest + '&size=' + t.s.f.size + '&name=' + encodeURIComponent(t.s.f.name), { method: 'POST' })
+            .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+          const info = await t.s.init;
+          await xhrSend('/chunk?id=' + info.id + '&offset=' + t.off, body, prog);
+        }
+        sent += t.len - t.last; t.last = t.len;
+        return;
+      } catch (e) {
+        sent -= t.last; t.last = 0;
+        if (attempt >= 3) throw e;
+        if (!t.single && String(e.message).includes('HTTP 404')) throw e;
+        await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
+      }
+    }
+  }
+  async function worker() { while (!err) { const i = next++; if (i >= tasks.length) return; try { await run(tasks[i]); } catch (e) { err = e; } } }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(STREAMS, tasks.length)) }, worker));
+  clearInterval(tick); if (wake) try { wake.release(); } catch (e) {}
+  const secs = Math.max(.001, (performance.now() - t0) / 1000);
+  if (err) fl.fail('Failed: ' + err.message);
+  else fl.done('Delivered  ·  ' + fmtSize(total) + ' in ' + secs.toFixed(1) + ' s  ·  avg ' + fmtRate(total * 8 / secs));
+  if (isLaptop) refreshShelf();
+}
+
+/* ---------------------------------------------------------------- lists (received / shelf) */
+function syncList(box, items, keyFn, build, state) {
+  const first = !state.init; state.init = true;
+  const keep = new Set(items.map(keyFn));
+  [...box.children].forEach(el => { if (!keep.has(el.dataset.k)) el.remove(); });
+  const have = new Set([...box.children].map(e => e.dataset.k));
+  items.filter(i => !have.has(keyFn(i))).reverse().forEach(i => {
+    const el = build(i, !first); el.dataset.k = keyFn(i); box.prepend(el);
+    if (!first) setTimeout(() => el.classList.remove('land'), 6000);
+  });
+}
+function tile(src, kind, name, size, extra, fresh) {
+  const t = document.createElement('div'); t.className = 'tile' + (fresh ? ' land' : '');
+  const pv = previewEl(kind, src, name); t.appendChild(pv);
+  const tm = document.createElement('div'); tm.className = 'tm';
+  const n = document.createElement('div'); n.className = 'tn'; n.textContent = name; n.title = name;
+  const s = document.createElement('div'); s.className = 'ts'; s.textContent = fmtSize(size) + (extra ? '  ·  ' + extra : '');
+  tm.appendChild(n); tm.appendChild(s); t.appendChild(tm);
+  return { t, pv, tm };
+}
+
+const recvState = {}, shelfState = {};
+let lastRecvJSON = '', lastShelfJSON = '';
+
+async function refreshReceived() {
+  try {
+    const r = await fetch('/received', { cache: 'no-store' }); if (!r.ok) return;
+    const data = await r.json();
+    const j = JSON.stringify(data.files.map(f => f.id)); if (j === lastRecvJSON) return; lastRecvJSON = j;
+    syncList($('inboxGrid'), data.files, f => String(f.id), (f, fresh) => {
+      const src = '/preview?id=' + f.id;
+      const { t, pv, tm } = tile(src, kindOf(f.name), f.name, f.size, 'saved to ' + data.dir.split(/[\\/]/).slice(-1)[0], fresh);
+      pv.onclick = () => window.open(src, '_blank');
+      const b = document.createElement('button'); b.className = 'btn ghost sm'; b.textContent = 'Show in folder';
+      b.onclick = () => fetch('/reveal?id=' + f.id, { method: 'POST' });
+      tm.appendChild(b); return t;
+    }, recvState);
+    $('inboxEmpty').hidden = data.files.length > 0;
+  } catch (e) {}
+}
+
+async function refreshShelf() {
+  try {
+    const r = await fetch('/files', { cache: 'no-store' }); if (!r.ok) return;
+    const text = await r.text(); if (text === lastShelfJSON) return; lastShelfJSON = text;
+    const files = JSON.parse(text);
+    if (isLaptop) {
+      syncList($('shelf'), files, f => f.name, f => {
+        const row = document.createElement('div'); row.className = 'row';
+        const d = document.createElement('div');
+        d.innerHTML = '<div class="tn"></div><div class="ts"></div>';
+        d.children[0].textContent = f.name; d.children[1].textContent = fmtSize(f.size);
+        const b = document.createElement('button'); b.className = 'btn red sm'; b.textContent = 'Stop sharing';
+        b.onclick = async () => { await fetch('/delete?name=' + encodeURIComponent(f.name), { method: 'POST' }); lastShelfJSON = ''; refreshShelf(); };
+        row.appendChild(d); row.appendChild(b); return row;
+      }, shelfState);
+      $('shelfEmpty').hidden = files.length > 0;
+    } else {
+      syncList($('inboxGrid'), files, f => f.name, (f, fresh) => {
+        const { t, tm } = tile('/download?inline=1&name=' + encodeURIComponent(f.name), kindOf(f.name), f.name, f.size, '', fresh);
+        const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = 'Save';
+        b.onclick = () => saveToPhone(f, b);
+        tm.appendChild(b); return t;
+      }, shelfState);
+      $('inboxEmpty').hidden = files.length > 0;
+    }
+  } catch (e) {}
+}
+
+function triggerDownload(href, name, revoke) {
+  const a = document.createElement('a'); a.href = href; a.download = name; a.style.display = 'none';
+  document.body.appendChild(a); a.click(); a.remove();
+  if (revoke) setTimeout(() => URL.revokeObjectURL(href), 60000);
+}
+async function saveToPhone(item, btn) {
+  const url = '/download?name=' + encodeURIComponent(item.name);
+  btn.disabled = true;
+  try {
+    if (item.size > BIG) {
+      triggerDownload(url, item.name); btn.textContent = 'Saving…';
+      setTimeout(() => { btn.disabled = false; btn.textContent = 'Save again'; }, 3000); return;
+    }
+    const parts = Math.max(1, Math.min(STREAMS, Math.ceil(item.size / (2 * 1024 * 1024))));
+    const per = Math.ceil(item.size / parts); let got = 0; const t0 = performance.now();
+    const bufs = await Promise.all(Array.from({ length: parts }, async (_, i) => {
+      const a = i * per, b = Math.min(item.size - 1, a + per - 1); if (a > b) return [];
+      const r = await fetch(url, { headers: { Range: 'bytes=' + a + '-' + b } });
+      if (r.status !== 206 && r.status !== 200) throw new Error('HTTP ' + r.status);
+      const rd = r.body.getReader(), out = [];
+      for (;;) {
+        const { done, value } = await rd.read(); if (done) break;
+        out.push(value); got += value.length;
+        btn.textContent = Math.round(got / Math.max(1, item.size) * 100) + '%  ·  ' + fmtRate(got * 8 / ((performance.now() - t0) / 1000));
+      }
+      return out;
+    }));
+    triggerDownload(URL.createObjectURL(new Blob(bufs.flat())), item.name, true);
+    btn.textContent = 'Saved ✓  ' + fmtRate(item.size * 8 / ((performance.now() - t0) / 1000));
+    setTimeout(() => { btn.disabled = false; btn.textContent = 'Save again'; }, 4000);
+  } catch (e) { btn.disabled = false; btn.textContent = 'Retry save'; }
+}
+
+/* ---------------------------------------------------------------- live link to the other device */
+async function drawQR() {
+  try {
+    const r = await fetch('/info', { cache: 'no-store' }); if (!r.ok) return;
+    const info = await r.json(); if (!info.qr || !info.qr.length) return;
+    const n = info.qr.length, q = 3, s = 5, c = $('qr'); c.width = c.height = (n + q * 2) * s;
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.fillStyle = '#000';
+    info.qr.forEach((row, y) => [...row].forEach((v, x) => { if (v === '1') g.fillRect((x + q) * s, (y + q) * s, s, s); }));
+    $('connUrl').textContent = info.url;
+  } catch (e) {}
+}
+let es = null;
+function connect() {
+  es = new EventSource('/events');
+  es.addEventListener('hello', e => {
+    const d = JSON.parse(e.data);
+    if (!isLaptop) setPill('ok', 'Connected  ·  ' + d.host);
+    refreshShelf(); if (isLaptop) refreshReceived();
+  });
+  es.addEventListener('peers', e => {
+    const d = JSON.parse(e.data);
+    if (d.phones.length) { setPill('ok', d.phones[0] + (d.phones.length > 1 ? ' +' + (d.phones.length - 1) : '') + ' connected'); $('connect').hidden = true; }
+    else { setPill('', 'Waiting for your phone…'); $('connect').hidden = false; drawQR(); }
+  });
+  es.addEventListener('received', () => refreshReceived());
+  es.addEventListener('shared', () => refreshShelf());
+  es.addEventListener('unshared', () => refreshShelf());
+  es.onerror = () => { setPill('bad', 'Reconnecting…'); };
+}
+connect();
+setInterval(refreshShelf, 5000);          // also picks up files dropped into the share folder by hand
+renderStage();
 </script>
 </body>
 </html>
 """
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 def safe_name(raw: str) -> str:
     name = os.path.basename(unquote(raw).replace("\\", "/")) or "file"
     name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name).strip(". ") or "file"
@@ -383,7 +624,7 @@ def unique_path(directory: str, name: str) -> str:
     base, ext = os.path.splitext(name)
     path = os.path.join(directory, name)
     n = 1
-    while os.path.exists(path):
+    while os.path.exists(path) or os.path.exists(path + ".part"):
         path = os.path.join(directory, f"{base} ({n}){ext}")
         n += 1
     return path
@@ -405,15 +646,292 @@ def list_shared():
     return items
 
 
+def device_label(ua: str) -> str:
+    if "iPhone" in ua:
+        return "iPhone"
+    if "iPad" in ua:
+        return "iPad"
+    m = re.search(r"Android[^;)]*;\s*([^;)]+?)(?:\s+Build|[;)])", ua)
+    if m and m.group(1).strip() not in ("K", "wv"):
+        return m.group(1).strip()
+    if "Android" in ua:
+        return "Android phone"
+    return "Phone"
+
+
+def reveal(path: str):
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select," + os.path.normpath(path)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Live link between the two pages (server-sent events)
+# ---------------------------------------------------------------------------
+class Client:
+    def __init__(self, kind, label):
+        self.kind, self.label = kind, label
+        self.q = queue.Queue(maxsize=500)
+
+
+class Hub:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = set()
+
+    @staticmethod
+    def _frame(event, data):
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+    def _phones(self):
+        return [c.label for c in self.clients if c.kind == "phone"]
+
+    def add(self, kind, label):
+        c = Client(kind, label)
+        with self.lock:
+            self.clients.add(c)
+            peers = self._phones()
+        if kind == "phone":
+            self.send("laptop", "peers", {"phones": peers})
+        else:
+            c.q.put(self._frame("peers", {"phones": peers}))
+        return c
+
+    def remove(self, c):
+        with self.lock:
+            self.clients.discard(c)
+            peers = self._phones()
+        if c.kind == "phone":
+            self.send("laptop", "peers", {"phones": peers})
+
+    def send(self, kind, event, data):
+        frame = self._frame(event, data)
+        with self.lock:
+            targets = [c for c in self.clients if c.kind == kind]
+        for c in targets:
+            try:
+                c.q.put_nowait(frame)
+            except queue.Full:
+                pass
+
+
+HUB = Hub()
+
+
+# ---------------------------------------------------------------------------
+# Receiving files: chunks arrive on several connections, land at their offset
+# ---------------------------------------------------------------------------
+RECEIVED = []                      # files received from phones during this run
+RECEIVED_LOCK = threading.Lock()
+UPLOADS = {}                       # id -> Upload (chunked transfers in progress)
+UPLOADS_LOCK = threading.Lock()
+
+
+class Upload:
+    def __init__(self, kind, name, size):
+        self.kind = kind           # "save" (phone -> laptop) or "share" (laptop -> phone)
+        directory = SAVE_DIR if kind == "save" else SHARE_DIR
+        self.dest = unique_path(directory, name)
+        self.part = self.dest + ".part"
+        self.size = size
+        self.received = 0
+        self.offsets = set()
+        self.finished = False
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.t0 = time.time()
+        self.touched = self.t0
+        self.f = open(self.part, "wb")
+        if size:
+            self.f.truncate(size)
+        self.fd = self.f.fileno()
+
+    def write(self, offset, mv):
+        if HAS_PWRITE:
+            done = 0
+            while done < len(mv):
+                done += os.pwrite(self.fd, mv[done:], offset + done)
+        else:
+            with self.wlock:
+                self.f.seek(offset)
+                self.f.write(mv)
+
+    def mark(self, offset, length):
+        """Record a finished chunk. Returns True exactly once: when the file is complete."""
+        with self.lock:
+            self.touched = time.time()
+            if offset not in self.offsets:
+                self.offsets.add(offset)
+                self.received += length
+            if self.received >= self.size and not self.finished:
+                self.finished = True
+                self.f.close()
+                os.replace(self.part, self.dest)
+                return True
+        return False
+
+    def abort(self):
+        with self.lock:
+            self.finished = True
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            try:
+                os.remove(self.part)
+            except OSError:
+                pass
+
+
+def sweep_uploads():
+    cutoff = time.time() - 3600
+    with UPLOADS_LOCK:
+        stale = [k for k, u in UPLOADS.items() if u.finished or u.touched < cutoff]
+        for k in stale:
+            u = UPLOADS.pop(k)
+            if not u.finished:
+                u.abort()
+
+
+def announce_done(up):
+    secs = max(time.time() - up.t0, 0.001)
+    name = os.path.basename(up.dest)
+    label = "RECEIVED" if up.kind == "save" else "SHARED"
+    print(f"  [{label}] {name}  {up.size/1e6:.1f} MB  "
+          f"({up.size/1e6/secs:.0f} MB/s, {up.size*8/secs/1e9:.2f} Gbps)")
+    if up.kind == "save":
+        item = {"id": secrets.token_hex(6), "name": name, "size": up.size,
+                "time": time.time(), "path": up.dest}
+        with RECEIVED_LOCK:
+            RECEIVED.append(item)
+        HUB.send("laptop", "received", {"id": item["id"]})
+    else:
+        HUB.send("phone", "shared", {"name": name})
+
+
+# ---------------------------------------------------------------------------
+# HTTPS: a self-signed certificate for this laptop, made once
+# ---------------------------------------------------------------------------
+def _make_cert_cryptography(cert_path, key_path, ips, host):
+    import datetime
+    import ipaddress
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "OfflineDrop")])
+    san = [x509.DNSName("localhost")]
+    if host:
+        san.append(x509.DNSName(host))
+    san += [x509.IPAddress(ipaddress.ip_address(i)) for i in ["127.0.0.1"] + ips]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder()
+            .subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=825))
+            .add_extension(x509.SubjectAlternativeName(san), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    with open(key_path, "wb") as f:
+        f.write(key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+    with open(cert_path, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+
+
+def _make_cert_openssl(cert_path, key_path, ips, host):
+    san = ["DNS:localhost", "IP:127.0.0.1"] + (["DNS:" + host] if host else []) + ["IP:" + i for i in ips]
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+         "-nodes", "-keyout", key_path, "-out", cert_path, "-days", "825",
+         "-subj", "/CN=OfflineDrop", "-addext", "subjectAltName=" + ",".join(san)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+def tls_context(ips):
+    """Return an SSLContext for the https listener, or None if no certificate is possible."""
+    try:
+        os.makedirs(CERT_DIR, exist_ok=True)
+        cert_path, key_path = os.path.join(CERT_DIR, "cert.pem"), os.path.join(CERT_DIR, "key.pem")
+        meta_path = os.path.join(CERT_DIR, "cert.json")
+        host = socket.gethostname()
+        have = None
+        try:
+            with open(meta_path) as f:
+                have = json.load(f)
+        except (OSError, ValueError):
+            pass
+        fresh = (have and os.path.exists(cert_path) and os.path.exists(key_path)
+                 and set(ips) <= set(have.get("ips", [])) and time.time() - have.get("made", 0) < 700 * 86400)
+        if not fresh:
+            all_ips = sorted(set(ips) | set((have or {}).get("ips", [])))
+            try:
+                _make_cert_cryptography(cert_path, key_path, all_ips, host)
+            except ImportError:
+                _make_cert_openssl(cert_path, key_path, all_ips, host)
+            with open(meta_path, "w") as f:
+                json.dump({"ips": all_ips, "made": time.time()}, f)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert_path, key_path)
+        return ctx
+    except Exception as e:
+        print(f"  (https is off: could not make a certificate: {e})")
+        return None
+
+
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+    def handle_error(self, request, client_address):
+        pass  # dropped connections and unaccepted certificates are normal here
+
+
+class TLSServer(QuietServer):
+    def __init__(self, addr, handler, ctx):
+        self.ctx = ctx
+        super().__init__(addr, handler)
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        return self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+
+
+# ---------------------------------------------------------------------------
+# The web server
+# ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        conn = self.request
+        if isinstance(conn, ssl.SSLSocket):
+            conn.settimeout(15)
+            conn.do_handshake()      # done here, in the connection's own thread
+            conn.settimeout(None)
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        super().setup()
 
     def log_message(self, *_):
         pass  # keep the terminal clean; we print our own lines
 
     def _is_local(self):
         # True only when the request comes from the laptop itself.
-        return self.client_address[0] in ("127.0.0.1", "::1")
+        return self.client_address[0] in LOCAL_ADDRS
 
     def _reply(self, code, body=b"", ctype="text/plain; charset=utf-8"):
         self.send_response(code)
@@ -423,127 +941,289 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _json(self, obj, code=200):
+        self._reply(code, json.dumps(obj).encode(), "application/json")
+
+    def _deny(self):
+        self.close_connection = True
+        self._reply(403, b"Only the laptop can do this")
+
+    def _q(self, key, default=""):
+        return parse_qs(urlparse(self.path).query).get(key, [default])[0]
+
+    # ---- routing ----------------------------------------------------------
     def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path in ("/", "/index.html"):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
             mode = "laptop" if self._is_local() else "phone"
-            self._reply(200, PAGE.replace("__MODE__", mode).encode(), "text/html; charset=utf-8")
-        elif parsed.path == "/files":
-            self._reply(200, json.dumps(list_shared()).encode(), "application/json")
-        elif parsed.path == "/received":
-            # What the phone has sent us: only the laptop itself may look at this list.
+            secure = ""
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if HTTPS_OK and host and not host.startswith("["):
+                secure = f"https://{host}:{HTTPS_PORT}"
+            html = PAGE.replace("__MODE__", mode).replace("__SECURE__", secure)
+            self._reply(200, html.encode(), "text/html; charset=utf-8")
+        elif path == "/events":
+            self._events()
+        elif path == "/files":
+            self._json(list_shared())
+        elif path == "/info":
             if not self._is_local():
-                self.close_connection = True
-                return self._reply(403, b"Only the laptop can do this")
+                return self._deny()
+            self._json(CONNECT)
+        elif path == "/received":
+            if not self._is_local():
+                return self._deny()
             with RECEIVED_LOCK:
-                items = list(reversed(RECEIVED))[:100]
-            body = {"dir": SAVE_DIR, "files": items, "now": time.time()}
-            self._reply(200, json.dumps(body).encode(), "application/json")
-        elif parsed.path == "/download":
-            self._download(parsed)
+                items = [{k: v for k, v in i.items() if k != "path"} for i in reversed(RECEIVED)][:100]
+            self._json({"dir": SAVE_DIR, "files": items, "now": time.time()})
+        elif path == "/preview":
+            if not self._is_local():
+                return self._deny()
+            with RECEIVED_LOCK:
+                item = next((i for i in RECEIVED if i["id"] == self._q("id")), None)
+            if not item or not os.path.isfile(item["path"]):
+                return self._reply(404, b"File not found")
+            self._serve_file(item["path"], item["name"], inline=True)
+        elif path == "/download":
+            name = os.path.basename(self._q("name"))
+            p = os.path.join(SHARE_DIR, name)
+            if not name or name.endswith(".part") or not os.path.isfile(p):
+                return self._reply(404, b"File not found")
+            self._serve_file(p, name, inline=self._q("inline") == "1")
         else:
             self._reply(404, b"Not found")
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/upload":
-            # Phone -> laptop (anyone on the network may send)
-            return self._receive(parsed, SAVE_DIR, "RECEIVING", "RECEIVED", record=True)
-        if parsed.path in ("/share", "/delete"):
-            # Laptop -> phone management: only the laptop itself may do this
+        path = urlparse(self.path).path
+        if path in ("/put", "/init", "/chunk"):
+            kind = self._q("dest", "save")
+            if kind not in ("save", "share") or (kind == "share" and not self._is_local()):
+                return self._deny()
+            if path == "/put":
+                return self._put(kind)
+            if path == "/init":
+                return self._init(kind)
+            return self._chunk()
+        if path in ("/delete", "/reveal"):
             if not self._is_local():
-                self.close_connection = True
-                return self._reply(403, b"Only the laptop can do this")
-            if parsed.path == "/share":
-                return self._receive(parsed, SHARE_DIR, "SHARING", "SHARED")
-            return self._delete(parsed)
+                return self._deny()
+            return self._delete() if path == "/delete" else self._reveal()
         self.close_connection = True
         self._reply(404, b"Not found")
 
-    def _receive(self, parsed, directory, start_label, done_label, record=False):
-        name = safe_name(parse_qs(parsed.query).get("name", ["file"])[0])
+    # ---- receiving --------------------------------------------------------
+    def _length(self):
         try:
-            remaining = int(self.headers.get("Content-Length", "0"))
+            n = int(self.headers.get("Content-Length", "0"))
+            if n < 0:
+                raise ValueError
+            return n
         except ValueError:
+            return None
+
+    def _drain(self, up, offset, length):
+        """Read `length` body bytes and write them into the file at `offset`."""
+        buf = bytearray(max(1, min(BUF, length)))
+        mv = memoryview(buf)
+        remaining, pos = length, offset
+        while remaining > 0:
+            n = self.rfile.readinto(mv[:min(len(buf), remaining)])
+            if not n:
+                raise ConnectionError("client disconnected")
+            up.write(pos, mv[:n])
+            pos += n
+            remaining -= n
+
+    def _put(self, kind):
+        """Whole file in one request (small files)."""
+        length = self._length()
+        if length is None:
             self.close_connection = True
             return self._reply(400, b"Bad length")
-
-        dest = unique_path(directory, name)
-        part = dest + ".part"
-        t0 = time.time()
-        total = remaining
-        print(f"  [{start_label}] {name}  {total/1e6:.1f} MB")
+        name = safe_name(self._q("name", "file"))
         try:
-            with open(part, "wb") as f:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(CHUNK, remaining))
-                    if not chunk:
-                        raise ConnectionError("client disconnected")
-                    f.write(chunk)
-                    remaining -= len(chunk)
-            os.replace(part, dest)
+            up = Upload(kind, name, length)
+        except OSError as e:
+            print(f"  [FAILED] {name}: {e}")
+            self.close_connection = True
+            return self._reply(500, b"Cannot write file")
+        try:
+            self._drain(up, 0, length)
+            up.mark(0, length)
         except Exception as e:
-            try:
-                os.remove(part)
-            except OSError:
-                pass
+            up.abort()
             print(f"  [FAILED] {name}: {e}")
             self.close_connection = True
             return
-
-        if record:
-            with RECEIVED_LOCK:
-                RECEIVED.append({"name": os.path.basename(dest), "size": total, "time": time.time()})
-        secs = max(time.time() - t0, 0.001)
         self._reply(200, b"ok")
-        print(f"  [{done_label}] {os.path.basename(dest)}  {total/1e6:.1f} MB  ({total/1e6/secs:.1f} MB/s)")
+        announce_done(up)
 
-    def _delete(self, parsed):
-        name = os.path.basename(parse_qs(parsed.query).get("name", [""])[0])
+    def _init(self, kind):
+        """Start a big file: reserve space, hand back an id the chunks refer to."""
+        try:
+            size = int(self._q("size", "-1"))
+        except ValueError:
+            size = -1
+        if size < 0:
+            return self._reply(400, b"Bad size")
+        sweep_uploads()
+        name = safe_name(self._q("name", "file"))
+        try:
+            up = Upload(kind, name, size)
+        except OSError as e:
+            print(f"  [FAILED] {name}: {e}")
+            return self._reply(500, b"Cannot write file")
+        uid = secrets.token_hex(8)
+        with UPLOADS_LOCK:
+            UPLOADS[uid] = up
+        print(f"  [RECEIVING] {name}  {size/1e6:.1f} MB" if kind == "save" else f"  [SHARING] {name}  {size/1e6:.1f} MB")
+        self._json({"id": uid})
+
+    def _chunk(self):
+        with UPLOADS_LOCK:
+            up = UPLOADS.get(self._q("id"))
+        length = self._length()
+        try:
+            offset = int(self._q("offset", "-1"))
+        except ValueError:
+            offset = -1
+        if up is None or up.finished:
+            self.close_connection = True
+            return self._reply(404, b"Unknown transfer")
+        if length is None or offset < 0 or offset + length > up.size:
+            self.close_connection = True
+            return self._reply(400, b"Bad range")
+        try:
+            self._drain(up, offset, length)
+        except Exception as e:
+            print(f"  [RETRY] {os.path.basename(up.dest)}: {e}")
+            self.close_connection = True
+            return
+        complete = up.mark(offset, length)
+        self._reply(200, b"ok")
+        if complete:
+            announce_done(up)
+
+    # ---- managing the shelf ----------------------------------------------
+    def _delete(self):
+        name = os.path.basename(self._q("name"))
         path = os.path.join(SHARE_DIR, name)
         if name and os.path.isfile(path):
             try:
                 os.remove(path)
                 print(f"  [UNSHARED] {name}")
+                HUB.send("phone", "unshared", {"name": name})
                 return self._reply(200, b"ok")
             except OSError as e:
                 print(f"  [FAILED] could not remove {name}: {e}")
                 return self._reply(500, b"Could not remove")
         self._reply(404, b"File not found")
 
-    def _download(self, parsed):
-        name = os.path.basename(parse_qs(parsed.query).get("name", [""])[0])
-        path = os.path.join(SHARE_DIR, name)
-        if not name or name.endswith(".part") or not os.path.isfile(path):
-            return self._reply(404, b"File not found")
+    def _reveal(self):
+        with RECEIVED_LOCK:
+            item = next((i for i in RECEIVED if i["id"] == self._q("id")), None)
+        if item and os.path.exists(item["path"]):
+            reveal(item["path"])
+            return self._reply(200, b"ok")
+        self._reply(404, b"File not found")
 
+    # ---- live events ------------------------------------------------------
+    def _events(self):
+        kind = "laptop" if self._is_local() else "phone"
+        client = HUB.add(kind, device_label(self.headers.get("User-Agent", "")) if kind == "phone" else "Laptop")
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(Hub._frame("hello", {"host": socket.gethostname(), "kind": kind}))
+            while True:
+                try:
+                    self.wfile.write(client.q.get(timeout=10))
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+        except OSError:
+            pass
+        finally:
+            HUB.remove(client)
+
+    # ---- sending ----------------------------------------------------------
+    def _serve_file(self, path, name, inline):
         size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes=") and size > 0:
+            try:
+                a, b = rng[6:].split(",")[0].split("-", 1)
+                if a == "":
+                    start, end = max(0, size - int(b)), size - 1
+                else:
+                    start = int(a)
+                    end = min(int(b), size - 1) if b else size - 1
+                code = 206
+            except ValueError:
+                start, end, code = 0, size - 1, 200
+            if code == 206 and (start > end or start >= size):
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        length = max(0, end - start + 1)
+        ctype = (mimetypes.guess_type(name)[0] or "application/octet-stream") if inline else "application/octet-stream"
         ascii_name = name.encode("ascii", "replace").decode().replace('"', "_")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(size))
-        self.send_header(
-            "Content-Disposition",
-            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}",
-        )
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Disposition",
+                         f"{'inline' if inline else 'attachment'}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-
+        if length == 0:
+            return
         t0 = time.time()
-        print(f"  [SENDING] {name}  {size/1e6:.1f} MB")
+        whole = code == 200 and not inline
+        if whole:
+            print(f"  [SENDING] {name}  {size/1e6:.1f} MB")
         try:
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(CHUNK)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            self._stream(path, start, length)
         except OSError as e:
-            print(f"  [FAILED] {name}: {e}")
+            if whole:
+                print(f"  [FAILED] {name}: {e}")
             self.close_connection = True
             return
-        secs = max(time.time() - t0, 0.001)
-        print(f"  [SENT] {name}  {size/1e6:.1f} MB  ({size/1e6/secs:.1f} MB/s)")
+        if whole:
+            secs = max(time.time() - t0, 0.001)
+            print(f"  [SENT] {name}  {size/1e6:.1f} MB  ({size/1e6/secs:.0f} MB/s, {size*8/secs/1e9:.2f} Gbps)")
+
+    def _stream(self, path, start, length):
+        sock = self.connection
+        with open(path, "rb") as f:
+            if hasattr(os, "sendfile") and not isinstance(sock, ssl.SSLSocket):
+                off, rem, fd = start, length, f.fileno()
+                while rem > 0:
+                    n = os.sendfile(sock.fileno(), fd, off, min(rem, 1 << 30))
+                    if n == 0:
+                        break
+                    off += n
+                    rem -= n
+            else:
+                f.seek(start)
+                buf = bytearray(max(1, min(BUF, length)))
+                mv = memoryview(buf)
+                rem = length
+                while rem > 0:
+                    n = f.readinto(mv[:min(len(buf), rem)])
+                    if not n:
+                        break
+                    sock.sendall(mv[:n])
+                    rem -= n
 
 
 # ---------------------------------------------------------------------------
@@ -788,6 +1468,8 @@ def qr_lines(text, quiet=2):
     return lines
 
 
+
+
 def local_ips():
     ips = []
     # Trick: no packets are sent, it just asks the OS which interface would be used.
@@ -805,10 +1487,21 @@ def local_ips():
 
 
 def main():
+    global HTTPS_OK
     os.makedirs(SAVE_DIR, exist_ok=True)
     os.makedirs(SHARE_DIR, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     ips = local_ips()
+    LOCAL_ADDRS.update(ips)
+
+    http_server = QuietServer(("0.0.0.0", PORT), Handler)
+    https_server = None
+    ctx = tls_context(ips)
+    if ctx:
+        try:
+            https_server = TLSServer(("0.0.0.0", HTTPS_PORT), Handler, ctx)
+            HTTPS_OK = True
+        except OSError as e:
+            print(f"  (https is off: port {HTTPS_PORT} is busy: {e})")
 
     print("\n  OfflineDrop is running")
     print(f"  Phone -> laptop files are saved to: {SAVE_DIR}")
@@ -816,20 +1509,31 @@ def main():
     print("  On THIS laptop, open this to send files to your phone:")
     print(f"    http://localhost:{PORT}\n")
     if ips:
+        primary = f"https://{ips[0]}:{HTTPS_PORT}" if HTTPS_OK else f"http://{ips[0]}:{PORT}"
+        CONNECT["url"] = primary
+        try:
+            CONNECT["qr"] = ["".join("1" if v else "0" for v in row) for row in make_qr(primary)]
+        except Exception:
+            pass
         print("  On your PHONE, scan the QR code with the camera,")
         print("  or open Safari/Chrome and type the address:")
-        for ip in ips:
-            url = f"http://{ip}:{PORT}"
-            print(f"\n    {url}\n")
-            try:
-                for line in qr_lines(url):
-                    print("    " + line)
-            except Exception:
-                pass  # the QR code is a convenience; the address above still works
+        print(f"\n    {primary}\n")
+        try:
+            for line in qr_lines(primary):
+                print("    " + line)
+        except Exception:
+            pass  # the QR code is a convenience; the address above still works
+        if HTTPS_OK:
+            print("\n  The phone shows a security warning the first time. That is your own")
+            print("  laptop: tap Advanced, then Proceed. It lets you flick the phone to send.")
+            print(f"  (No flick needed? http://{ips[0]}:{PORT} works too, with swipe only.)")
     else:
         print("  Couldn't detect an IP. Connect both devices to the same network,")
         print(f"  find the laptop's IP address, and open http://<that-ip>:{PORT} on the phone.")
     print("\n  Press Ctrl+C to stop.\n")
+
+    if https_server:
+        threading.Thread(target=https_server.serve_forever, daemon=True).start()
 
     # Open the laptop page automatically (harmless if it fails).
     try:
@@ -838,7 +1542,7 @@ def main():
         pass
 
     try:
-        server.serve_forever()
+        http_server.serve_forever()
     except KeyboardInterrupt:
         print("\n  Stopped.")
 
