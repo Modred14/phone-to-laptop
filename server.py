@@ -1443,7 +1443,7 @@ PAGE = r"""<!doctype html>
   @keyframes navIn { from { opacity:0; transform:translateY(-18px); } to { opacity:1; transform:none; } }
   .topbar { max-width:1120px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 10px 9px 16px; border-radius:999px;
          background:var(--glass); -webkit-backdrop-filter:blur(16px) saturate(140%); backdrop-filter:blur(16px) saturate(140%); border:1px solid var(--edge); box-shadow:var(--glass-shadow); }
-  .brand { display:flex; align-items:center; gap:10px; font:700 19px/1 var(--display); letter-spacing:-.025em; min-width:0; }
+  .brand { display:flex; align-items:center; gap:10px; font:700 19px/1 var(--display); letter-spacing:-.025em; min-width:0; white-space:nowrap; flex:none; }
   .brand i { width:32px; height:32px; border-radius:9px; flex:none; background:var(--accent); display:grid; place-items:center; }
   .pill { display:inline-flex; align-items:center; gap:8px; font-size:13.5px; font-weight:500; color:var(--mut); padding:6px 12px; border:1px solid var(--border2); border-radius:999px; background:rgba(255,255,255,.05); max-width:62%;
           transition:color .3s var(--ease), border-color .3s var(--ease), background .3s var(--ease); }
@@ -1481,8 +1481,11 @@ PAGE = r"""<!doctype html>
   .kicker { font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--mut); font-weight:600; margin:0 0 10px; }
   h1 { margin:0 0 6px; font:700 34px/1.08 var(--display); letter-spacing:-.035em; transition:opacity .2s ease, transform .3s var(--ease); }
   h1.out { opacity:0; transform:translateY(-6px); }
-  .dz { border:1.5px dashed rgba(255,255,255,.24); background:rgba(255,255,255,.03); border-radius:14px; padding:30px 20px 26px; margin-top:18px; transition:border-color .3s ease, background .3s ease; }
+  .dz { border:1.5px dashed rgba(255,255,255,.24); background:rgba(255,255,255,.03); border-radius:14px; padding:30px 20px 26px; margin-top:18px; transition:border-color .3s ease, background .3s ease, transform .25s var(--spring); }
   @media (hover:hover) { .stage:hover .dz { border-color:rgba(160,185,255,.5); background:rgba(255,255,255,.05); } }
+  .stage.idle { cursor:pointer; }
+  .dz:active { transform:scale(.99); }
+  .dz:focus-visible { outline:3px solid var(--accent-hi); outline-offset:3px; }
   .dz-ico { width:54px; height:54px; border-radius:50%; background:rgba(255,255,255,.08); border:1px solid var(--border2); display:grid; place-items:center; margin:0 auto 14px; color:var(--ink); transition:transform .5s var(--spring); }
   .stage:hover .dz-ico { transform:translateY(-3px) scale(1.06); }
   .lead { margin:0 auto; max-width:34ch; color:var(--mut); font-size:15px; line-height:1.55; text-wrap:balance; }
@@ -1617,7 +1620,7 @@ PAGE = r"""<!doctype html>
       <p class="kicker" id="kicker">Send</p>
       <h1 id="headline">Send a file</h1>
       <div class="reveal on" id="leadWrap"><div class="in">
-        <div class="dz">
+        <div class="dz" id="dz" role="button" tabindex="0" aria-label="Choose files to send">
           <div class="dz-ico" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M6.5 9.5L12 4l5.5 5.5M5 20h14"/></svg></div>
           <p class="lead" id="lead"></p>
         </div>
@@ -1775,6 +1778,7 @@ function renderStage() {
   const has = staged.length > 0;
   reveal($('deckWrap'), has); reveal($('leadWrap'), !has);
   $('throwBtn').classList.toggle('gone', !has); $('throwBtn').tabIndex = has ? 0 : -1;
+  $('stage').classList.toggle('idle', !has); $('dz').tabIndex = has ? -1 : 0;
   setHeadline(has ? 'Ready to send' : (thrownOnce ? 'Send another file' : 'Send a file'));
   $('choose').textContent = has ? 'Change' : 'Choose files';
   $('choose').classList.toggle('ghost', has);
@@ -1798,6 +1802,12 @@ function renderStage() {
 function stage(files) { if (!files.length || throwing) return; staged = files; renderStage(); }
 
 $('choose').onclick = () => $('files').click();
+// tap anywhere on the send box (while no files are picked) to choose files
+$('stage').addEventListener('click', e => {
+  if (staged.length || throwing || e.target.closest('button, a, input')) return;
+  $('files').click();
+});
+$('dz').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!staged.length && !throwing) $('files').click(); } });
 $('files').onchange = e => { stage([...e.target.files]); e.target.value = ''; };
 $('throwBtn').onclick = () => throwIt(0);
 card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === ' ') { e.preventDefault(); throwIt(0); } });
@@ -2112,7 +2122,7 @@ function connect() {
   es = new EventSource('/events');
   es.addEventListener('hello', e => {
     const d = JSON.parse(e.data);
-    if (!isLaptop) setPill('ok', 'Connected  ·  ' + d.host);
+    if (!isLaptop) setPill('ok', 'Connected');
     refreshShelf(); if (isLaptop) refreshReceived();
   });
   es.addEventListener('peers', e => {
